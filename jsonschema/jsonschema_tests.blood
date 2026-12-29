@@ -63,6 +63,16 @@ test "a report names the instance location, the keyword location and the reason"
     assert "${r.errors[2]}" == "/n: 3 is less than the minimum [#/properties/n/minimum]"
 }
 
+test "a false schema in place of extra properties or items names what it refused" {
+    let s = schema_of("{\"properties\": {\"a\": true}, \"additionalProperties\": false}")
+    let r = s.validate_text("{\"a\": 1, \"admin\": true}") ?? Report { valid: true, errors: [], truncated: false }
+    assert r.errors.len() == 1
+    assert "${r.errors[0]}" == "/admin: property `admin` is not allowed [#/additionalProperties]"
+    let t = schema_of("{\"prefixItems\": [true], \"items\": false}")
+    let r2 = t.validate_text("[1, 2]") ?? Report { valid: true, errors: [], truncated: false }
+    assert "${r2.errors[0]}" == "/1: item 1 is not allowed [#/items]"
+}
+
 test "reports stop at max_errors and say they were cut" {
     let v = parse_json("{\"items\": {\"type\": \"string\"}}") ?? std.json.Value.Null
     let s = compile_with(v, [], Options { max_errors: 2 }) ?? panic_schema()

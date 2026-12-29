@@ -393,7 +393,7 @@ priv fn eval_array(s: Schema, mut ctx: Ctx, n: Node, items: buf<std.json.Value>,
     if prefix > 0 { ann.items_upto = std.num.max(ann.items_upto, std.num.min(prefix, len)) }
     if n.items is .Some(c) {
         for i in prefix..std.num.max(prefix, len) {
-            let (r, _) = eval(s, mut ctx, c, items[i], "${path}/${i}")
+            let r = eval_child(s, mut ctx, n, "items", c, items[i], "${path}/${i}", "item ${i} is not allowed")
             if !r {
                 ok = false
                 if done(ctx, ok) { return false }
@@ -430,7 +430,7 @@ priv fn eval_array(s: Schema, mut ctx: Ctx, n: Node, items: buf<std.json.Value>,
             }
             for i in ann.items_upto..std.num.max(ann.items_upto, len) {
                 if hit[i] { continue }
-                let (r, _) = eval(s, mut ctx, c, items[i], "${path}/${i}")
+                let r = eval_child(s, mut ctx, n, "unevaluatedItems", c, items[i], "${path}/${i}", "item ${i} is not allowed")
                 if !r {
                     ok = false
                     if done(ctx, ok) { return false }
@@ -526,7 +526,7 @@ priv fn eval_object(s: Schema, mut ctx: Ctx, n: Node, keys: buf<str>, values: bu
     if n.additional_properties is .Some(c) {
         for i in 0u64..len {
             if covered[i] { continue }
-            let (r, _) = eval(s, mut ctx, c, values[i], "${path}/${escape_token(keys[i])}")
+            let r = eval_child(s, mut ctx, n, "additionalProperties", c, values[i], "${path}/${escape_token(keys[i])}", "property `${keys[i]}` is not allowed")
             if !r {
                 ok = false
                 if done(ctx, ok) { return false }
@@ -542,7 +542,7 @@ priv fn eval_object(s: Schema, mut ctx: Ctx, n: Node, keys: buf<str>, values: bu
             }
             for i in 0u64..len {
                 if evaluated.contains(keys[i]) { continue }
-                let (r, _) = eval(s, mut ctx, c, values[i], "${path}/${escape_token(keys[i])}")
+                let r = eval_child(s, mut ctx, n, "unevaluatedProperties", c, values[i], "${path}/${escape_token(keys[i])}", "property `${keys[i]}` is not allowed")
                 if !r {
                     ok = false
                     if done(ctx, ok) { return false }
@@ -552,6 +552,17 @@ priv fn eval_object(s: Schema, mut ctx: Ctx, n: Node, keys: buf<str>, values: bu
         }
     }
     ok
+}
+
+/// Evaluates child schema `c` at `path`; a `false` child is reported as `why`, at the keyword
+/// that holds it, instead of a bare refusal.
+priv fn eval_child(s: Schema, mut ctx: Ctx, n: Node, kw: str, c: u64, v: std.json.Value, path: str, why: str) -> bool {
+    if s.nodes[c].always is .Some(b) {
+        if !b { report(s, mut ctx, path, n, kw, why) }
+        return b
+    }
+    let (r, _) = eval(s, mut ctx, c, v, path)
+    r
 }
 
 priv fn has_key(keys: buf<str>, name: str) -> bool {
