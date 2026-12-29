@@ -119,8 +119,8 @@ The validator is built to check data from people and programs you do not trust:
 `jsonschema/testdata` holds the draft 2020-12 cases of the official JSON-Schema-Test-Suite (commit `5010d028`, MIT license, see [`jsonschema/testdata/suite/LICENSE`](jsonschema/testdata/suite/LICENSE)). Run them with:
 
 ```
-blood run jsonschema.suite.main            # everything
-blood run jsonschema.suite.main unevaluated  # files whose name contains the filter
+blood run jsonschema.suite.main               # everything
+blood run jsonschema.suite.main -- unevaluated  # files whose name contains the filter
 ```
 
 Tests tagged `format-assertion` run with `assert_formats: true`. The result is `passed 2425, failed 0, known gaps 3`. The gaps are listed with reasons in [`jsonschema/testdata/KNOWN`](jsonschema/testdata/KNOWN):

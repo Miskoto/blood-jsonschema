@@ -1,4 +1,4 @@
-/// `blood run jsonschema.suite.main [filter]`: every draft 2020-12 case of the official test suite, from the
+/// `blood run jsonschema.suite.main [-- filter]`: every draft 2020-12 case of the official test suite, from the
 /// copy in `jsonschema/testdata`. Prints each failure, then the totals; fails if any test fails.
 namespace jsonschema.suite
 

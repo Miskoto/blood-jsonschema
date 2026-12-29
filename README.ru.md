@@ -119,8 +119,8 @@ pub fn main() fails { jsonschema.Error } {
 В `jsonschema/testdata` лежат случаи draft 2020-12 из официального JSON-Schema-Test-Suite (коммит `5010d028`, лицензия MIT, см. [`jsonschema/testdata/suite/LICENSE`](jsonschema/testdata/suite/LICENSE)). Запуск:
 
 ```
-blood run jsonschema.suite.main              # всё
-blood run jsonschema.suite.main unevaluated  # файлы, в имени которых есть фильтр
+blood run jsonschema.suite.main                 # всё
+blood run jsonschema.suite.main -- unevaluated  # файлы, в имени которых есть фильтр
 ```
 
 Тесты с меткой `format-assertion` идут с `assert_formats: true`. Итог: `passed 2425, failed 0, known gaps 3`. Пробелы с причинами перечислены в [`jsonschema/testdata/KNOWN`](jsonschema/testdata/KNOWN):
