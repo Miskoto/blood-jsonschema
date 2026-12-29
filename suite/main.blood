@@ -1,0 +1,181 @@
+/// `blood run jsonschema.suite.main [filter]`: every draft 2020-12 case of the official test suite, from the
+/// copy in `jsonschema/testdata`. Prints each failure, then the totals; fails if any test fails.
+namespace jsonschema.suite
+
+pub struct Tally {
+    pub passed: u64 = 0
+    pub failed: u64 = 0
+    /// Failures listed in testdata/KNOWN.
+    pub known: u64 = 0
+    /// "file :: case :: test" lines from testdata/KNOWN; `*` as the test covers the whole case.
+    pub gaps: Vec<str> = []
+    /// Gaps that were seen failing.
+    pub seen: Vec<str> = []
+}
+
+priv fn known_gap(mut tally: Tally, file: str, case: str, name_of_test: str) -> bool {
+    for g in [ "${file} :: ${case} :: ${name_of_test}", "${file} :: ${case} :: *" ] {
+        if tally.gaps.contains(g) {
+            if !tally.seen.contains(g) { tally.seen.push(g.clone()) }
+            return true
+        }
+    }
+    false
+}
+
+priv fn field(v: std.json.Value, name: str) -> Option<std.json.Value> {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == name { return .Some(values[i].clone()) }
+            }
+            Option<std.json.Value>.None
+        }
+        _ => Option<std.json.Value>.None,
+    }
+}
+
+priv fn text(v: std.json.Value, name: str) -> str {
+    if field(v, name) is .Some(x) {
+        if x.as_str() is .Some(s) { return s.clone() }
+    }
+    ""
+}
+
+priv fn items(v: Option<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .Some(x) {
+        match x {
+            std.json.Value.List { items } => {
+                for i in 0u64..items.len() { out.push(items[i].clone()) }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The suite's own rule (validation/README.md, "Compatibility matching") for release 2020.
+pub fn compatible(spec: str) -> bool {
+    if spec.is_empty() { return true }
+    let under = 2020u64
+    let ok = true
+    for c in spec.split(",") {
+        let (op, num) = if c.starts_with("<=") { ("<=", c[2..c.len()].clone()) } else if c.starts_with("=") { ("=", c[1..c.len()].clone()) } else { ("", c.clone()) }
+        let v = 0u64
+        for i in 0u64..num.len() { v = v * 10 + (num.byte(i) - 48).to_u64() }
+        ok = if op == "<=" { under <= v } else if op == "=" { under == v } else { under >= v }
+        if under <= v { break }
+    }
+    ok
+}
+
+priv fn has_tag(case: std.json.Value, tag: str) -> bool {
+    for t in items(field(case, "tags")) {
+        if t.as_str() is .Some(s) {
+            if s == tag { return true }
+        }
+    }
+    false
+}
+
+priv fn run_file(path: str, name: str, mut tally: Tally) needs { std.sys.Fs, std.sys.Stdio } {
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    let body = match move read {
+        .Some(t) => t,
+        .None => {
+            std.sys.Stdio.eprintln("cannot read ${path}")
+            tally.failed = tally.failed + 1
+            return
+        }
+    }
+    let parsed = try std.json.decode<std.json.Value>(body)
+    let doc = match move parsed {
+        .Ok(v) => v,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("cannot parse ${path}")
+            tally.failed = tally.failed + 1
+            return
+        }
+    }
+    for case in items(field(doc, "tests")) {
+        let tests = items(field(case, "tests"))
+        if !compatible(text(case, "compatibility")) {
+            continue
+        }
+        let assertion = has_tag(case, "format-assertion")
+        let docs: Vec<(str, std.json.Value)> = []
+        if field(case, "externalSchemas") is .Some(ext) {
+            match ext {
+                std.json.Value.Object { keys, values } => {
+                    for i in 0u64..keys.len() { docs.push((keys[i].clone(), values[i].clone())) }
+                }
+                _ => {}
+            }
+        }
+        let schema_v = field(case, "schema") ?? std.json.Value.Null
+        let options = jsonschema.Options { assert_formats: assertion }
+        let compiled = try jsonschema.compile_with(schema_v, docs, options)
+        match move compiled {
+            .Err(e) => {
+                if known_gap(mut tally, name, text(case, "description"), "*") {
+                    tally.known = tally.known + tests.len()
+                } else {
+                    tally.failed = tally.failed + tests.len()
+                    std.sys.Stdio.eprintln("FAIL ${name} :: ${text(case, "description")} :: compile: ${e}")
+                }
+            }
+            .Ok(schema) => {
+                for t in tests {
+                    let data = field(t, "data") ?? std.json.Value.Null
+                    let want = (field(t, "valid") ?? std.json.Value.Null).as_bool() ?? false
+                    let fast = schema.is_valid(data)
+                    let full = schema.validate(data)
+                    if fast == want && full.valid == want && (want == full.errors.is_empty()) {
+                        tally.passed = tally.passed + 1
+                    } else if known_gap(mut tally, name, text(case, "description"), text(t, "description")) {
+                        tally.known = tally.known + 1
+                    } else {
+                        tally.failed = tally.failed + 1
+                        let why = if full.errors.len() > 0 { " (${full.errors[0].keyword}: ${full.errors[0].message})" } else { "" }
+                        std.sys.Stdio.eprintln("FAIL ${name} :: ${text(case, "description")} :: ${text(t, "description")} :: want ${want}, is_valid ${fast}, validate ${full.valid}${why}")
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let filter = if args.len() > 0 { args[0].clone() } else { "" }
+        let tally = Tally {}
+        let known = std.sys.Fs.read_text("jsonschema/testdata/KNOWN")?
+        for line in known.split("\n") {
+            let l = line.trim()
+            if !l.is_empty() && !l.starts_with("#") { tally.gaps.push(l.clone()) }
+        }
+        for dir in ["jsonschema/testdata/suite", "jsonschema/testdata/optional"] {
+            let index = std.sys.Fs.read_text("${dir}/INDEX")?
+            for line in index.split("\n") {
+                let name = line.trim()
+                if name.is_empty() { continue }
+                let label = "${dir[20..dir.len()]}/${name}"
+                if !filter.is_empty() && !label.contains(filter) { continue }
+                run_file("${dir}/${name}", label, mut tally)
+            }
+        }
+        let stale = 0u64
+        if filter.is_empty() {
+            for g in tally.gaps {
+                if !tally.seen.contains(g) {
+                    std.sys.Stdio.eprintln("PASSES NOW, remove from KNOWN: ${g}")
+                    stale = stale + 1
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("passed ${tally.passed}, failed ${tally.failed}, known gaps ${tally.known}")
+        if tally.failed > 0 || stale > 0 { fail std.Malformed { at: 0 } }
+    }
+}

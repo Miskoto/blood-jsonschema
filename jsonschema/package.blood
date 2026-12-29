@@ -1,0 +1,10 @@
+/// `jsonschema`: JSON Schema draft 2020-12 validation over `std.json.Value`. Schemas compile once
+/// (every `$ref` resolved up front, nothing fetched); validation reports each violation with its
+/// instance and schema location. Pure Blood: no capabilities, no FFI.
+Package {
+    name: "jsonschema"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Fs]
+    deps: [Dep { name: "regex", source: .Blood, caps: [] }]
+}

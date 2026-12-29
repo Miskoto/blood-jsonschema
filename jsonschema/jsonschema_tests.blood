@@ -1,0 +1,428 @@
+/// Behaviour the official suite does not pin down: reports, limits, refusals, exact numbers,
+/// URI resolution, and fuzzing for "never traps". The suite itself runs with
+/// `blood run jsonschema.suite.main`.
+namespace jsonschema
+
+priv fn to_buf<T: std.Clone>(v: Vec<T>) -> buf<T> {
+    let b = std.buf.new<T>()
+    for x in v { b.push(x.clone()) }
+    b
+}
+
+priv fn schema_of(text: str) -> Schema {
+    let r = try compile_text(text)
+    match move r {
+        .Ok(s) => s,
+        .Err(_) => panic_schema(),
+    }
+}
+
+priv fn panic_schema() -> Schema {
+    assert false
+    compile(std.json.Value.Bool { value: true }) ?? panic_schema()
+}
+
+priv fn compile_kind(text: str) -> Option<ErrorKind> {
+    let r = try compile_text(text)
+    match r {
+        .Ok(_) => Option<ErrorKind>.None,
+        .Err(e) => .Some(e.kind),
+    }
+}
+
+priv fn valid(s: Schema, instance: str) -> bool {
+    let r = try s.validate_text(instance)
+    match r {
+        .Ok(rep) => {
+            // The fast path and the full report agree, and a report explains every failure.
+            let v = parse_json(instance) ?? std.json.Value.Null
+            assert s.is_valid(v) == rep.valid
+            assert rep.valid == rep.errors.is_empty()
+            rep.valid
+        }
+        .Err(_) => {
+            assert false
+            false
+        }
+    }
+}
+
+test "a report names the instance location, the keyword location and the reason" {
+    let s = schema_of("{\"properties\": {\"a~b\": {\"type\": \"string\"}, \"n\": {\"minimum\": 10}}, \"required\": [\"id\"]}")
+    let r = s.validate_text("{\"a~b\": 1, \"n\": 3}") ?? Report { valid: true, errors: [], truncated: false }
+    assert !r.valid
+    assert r.errors.len() == 3
+    assert r.errors[0].instance == ""
+    assert r.errors[0].keyword == "#/required"
+    assert r.errors[0].message == "missing property `id`"
+    assert r.errors[1].instance == "/a~0b"
+    assert r.errors[1].keyword == "#/properties/a~0b/type"
+    assert r.errors[1].message == "expected string, found number"
+    assert r.errors[2].instance == "/n"
+    assert r.errors[2].keyword == "#/properties/n/minimum"
+    assert "${r.errors[2]}" == "/n: 3 is less than the minimum [#/properties/n/minimum]"
+}
+
+test "reports stop at max_errors and say they were cut" {
+    let v = parse_json("{\"items\": {\"type\": \"string\"}}") ?? std.json.Value.Null
+    let s = compile_with(v, [], Options { max_errors: 2 }) ?? panic_schema()
+    let r = s.validate_text("[1, 2, 3, 4]") ?? Report { valid: true, errors: [], truncated: false }
+    assert !r.valid
+    assert r.errors.len() == 2
+    assert r.truncated
+}
+
+test "schemas that refer to themselves without end are invalid, not a crash" {
+    assert !valid(schema_of("{\"$$ref\": \"#\"}"), "1")
+    assert !valid(schema_of("{\"$$defs\": {\"a\": {\"$$ref\": \"#/$$defs/b\"}, \"b\": {\"$$ref\": \"#/$$defs/a\"}}, \"$$ref\": \"#/$$defs/a\"}"), "{}")
+    let s = schema_of("{\"$$ref\": \"#\"}")
+    let r = s.validate(std.json.Value.Null)
+    assert r.errors.len() == 1
+    assert r.errors[0].message == "schema nesting deeper than max_depth"
+}
+
+test "evaluation is bounded by max_steps and fails closed" {
+    let v = parse_json("{\"items\": {\"type\": \"integer\"}}") ?? std.json.Value.Null
+    let s = compile_with(v, [], Options { max_steps: 50 }) ?? panic_schema()
+    let small: Vec<std.json.Value> = []
+    let big: Vec<std.json.Value> = []
+    for i in 0u64..40 { small.push(std.json.Value.Number { value: std.json.Number { text: "${i}" } }) }
+    for i in 0u64..60 { big.push(std.json.Value.Number { value: std.json.Number { text: "${i}" } }) }
+    assert s.is_valid(std.json.Value.List { items: to_buf(small) })
+    let r = s.validate(std.json.Value.List { items: to_buf(big) })
+    assert !r.valid
+    assert r.errors[r.errors.len() - 1].message == "evaluation took more than max_steps"
+}
+
+priv fn nested(depth: u64) -> std.json.Value {
+    let v = std.json.Value.Null
+    for _ in 0u64..depth {
+        let one: Vec<std.json.Value> = [v]
+        v = std.json.Value.List { items: to_buf(one) }
+    }
+    v
+}
+
+test "deep instances are compared and walked within fixed limits" {
+    let deep = nested(300)
+    // uniqueItems, const and enum would recurse as deep as the data: they stop and fail closed.
+    assert !schema_of("{\"uniqueItems\": true}").is_valid(std.json.Value.List { items: to_buf([deep.clone(), std.json.Value.Null]) })
+    let c = compile(std.json.Value.Object { keys: to_buf(["const"]), values: to_buf([nested(10)]) }) ?? panic_schema()
+    assert c.is_valid(nested(10))
+    assert !c.is_valid(deep)
+    assert !schema_of("{\"enum\": [1, [[[]]]]}").is_valid(deep)
+    // A schema that would hold such a value is refused when compiled.
+    let r = try compile(std.json.Value.Object { keys: to_buf(["const"]), values: to_buf([deep.clone()]) })
+    assert (match r { .Err(e) => e.kind == .TooLarge, _ => false })
+    // A recursive schema follows the data only to max_depth.
+    assert !schema_of("{\"items\": {\"$$ref\": \"#\"}}").is_valid(deep)
+    // Each level costs two frames: the items subschema, then the $$ref hop.
+    assert schema_of("{\"items\": {\"$$ref\": \"#\"}}").is_valid(nested(50))
+}
+
+test "a repeated key is refused in JSON text and invalid in a value" {
+    let r = try parse_json("{\"a\": [{\"role\": \"user\", \"role\": \"admin\"}]}")
+    assert (match r { .Err(e) => e.kind == .InvalidJson && e.detail == "duplicate key `role`", _ => false })
+    let s = schema_of("{\"properties\": {\"role\": {\"const\": \"user\"}}}")
+    assert valid(s, "{\"role\": \"user\"}")
+    let dup = std.json.Value.Object { keys: to_buf(["role", "role"]), values: to_buf([std.json.Value.Str { value: "user" }, std.json.Value.Str { value: "admin" }]) }
+    let rep = s.validate(dup)
+    assert !rep.valid
+    assert rep.errors[0].message == "duplicate key `role`"
+}
+
+test "schemas that are not 2020-12 or not complete are refused at compile time" {
+    assert compile_kind("{\"$$ref\": \"#/$$defs/nope\"}") == .Some(ErrorKind.UnresolvedRef)
+    assert compile_kind("{\"$$ref\": \"https://example.com/other.json\"}") == .Some(ErrorKind.UnresolvedRef)
+    assert compile_kind("{\"pattern\": \"(?=a)b\"}") == .Some(ErrorKind.UnsupportedPattern)
+    assert compile_kind("{\"pattern\": \"(a)\\\\1\"}") == .Some(ErrorKind.UnsupportedPattern)
+    assert compile_kind("{\"$$schema\": \"http://json-schema.org/draft-07/schema#\"}") == .Some(ErrorKind.Unsupported)
+    assert compile_kind("{\"type\": \"strin\"}") == .Some(ErrorKind.InvalidSchema)
+    assert compile_kind("{\"minimum\": \"1\"}") == .Some(ErrorKind.InvalidSchema)
+    assert compile_kind("{\"required\": [\"a\", \"a\"]}") == .Some(ErrorKind.InvalidSchema)
+    assert compile_kind("{\"multipleOf\": 0}") == .Some(ErrorKind.InvalidSchema)
+    assert compile_kind("{\"$$id\": \"#frag\"}") == .Some(ErrorKind.InvalidSchema)
+    assert compile_kind("{\"type\": \"string\", \"type\": \"number\"}") == .Some(ErrorKind.InvalidJson)
+    assert compile_kind("{\"properties\": 1}") == .Some(ErrorKind.InvalidSchema)
+    assert compile_kind("{\"allOf\": []}") == .Some(ErrorKind.InvalidSchema)
+    assert compile_kind("[]") == .Some(ErrorKind.InvalidSchema)
+    assert compile_kind("{") == .Some(ErrorKind.InvalidJson)
+    assert compile_kind("{\"$$schema\": \"https://json-schema.org/draft/2020-12/schema\", \"type\": \"string\"}").is_none()
+    // A $ref inside an unknown keyword is harmless until it is used.
+    assert compile_kind("{\"x-extra\": {\"$$ref\": \"#/nowhere\"}}").is_none()
+}
+
+test "other documents are found by URI, never fetched" {
+    let other = parse_json("{\"$$defs\": {\"id\": {\"type\": \"integer\", \"minimum\": 1}}}") ?? std.json.Value.Null
+    let main = parse_json("{\"properties\": {\"id\": {\"$$ref\": \"https://example.com/common.json#/$$defs/id\"}}}") ?? std.json.Value.Null
+    let s = compile_with(main, [("https://example.com/common.json", other)], Options {}) ?? panic_schema()
+    assert valid(s, "{\"id\": 3}")
+    assert !valid(s, "{\"id\": 0}")
+    let r = try compile_with(main, [("common.json", std.json.Value.Bool { value: true })], Options {})
+    assert (match r { .Err(e) => e.kind == .InvalidSchema, _ => false })
+}
+
+test "numbers compare and divide exactly" {
+    assert valid(schema_of("{\"multipleOf\": 0.0001}"), "0.0075")
+    assert valid(schema_of("{\"multipleOf\": 0.1}"), "0.3")
+    assert !valid(schema_of("{\"multipleOf\": 0.1}"), "0.31")
+    assert valid(schema_of("{\"multipleOf\": 3}"), "1e3") == false
+    assert valid(schema_of("{\"multipleOf\": 5}"), "1e3")
+    assert valid(schema_of("{\"maximum\": 1e400}"), "1e399")
+    assert !valid(schema_of("{\"maximum\": 1e400}"), "1.0000000000000000000001e400")
+    assert valid(schema_of("{\"minimum\": -0}"), "0")
+    assert valid(schema_of("{\"exclusiveMinimum\": 1}"), "1.0000000000000000000000000001")
+    assert !valid(schema_of("{\"exclusiveMinimum\": 1}"), "1.0")
+    assert valid(schema_of("{\"type\": \"integer\"}"), "1.0")
+    assert valid(schema_of("{\"type\": \"integer\"}"), "1e999999")
+    assert !valid(schema_of("{\"type\": \"integer\"}"), "1.5")
+    assert valid(schema_of("{\"const\": 1}"), "1.00e0")
+    assert valid(schema_of("{\"enum\": [{\"a\": [1.0]}]}"), "{\"a\": [1]}")
+    assert !valid(schema_of("{\"uniqueItems\": true}"), "[1, 1.0]")
+    assert !valid(schema_of("{\"uniqueItems\": true}"), "[{\"a\": 1, \"b\": 2}, {\"b\": 2, \"a\": 1}]")
+    assert valid(schema_of("{\"uniqueItems\": true}"), "[\"1\", 1, true, null, [1], {\"1\": 1}]")
+    // Scales too far apart for exact division fail closed instead of running for ever.
+    assert !valid(schema_of("{\"multipleOf\": 1e-100000}"), "1e100000")
+    let n = Num.parse("-12.50e3") ?? Num { neg: false, digits: [], exp: 0 }
+    assert n.neg
+    assert n.digits == [1u8, 2, 5]
+    assert n.exp == 2
+    for bad in ["1e2000000000", "1.", ".5", "+1", "1e", "--1", "0x10", ""] {
+        let r = try Num.parse(bad)
+        assert r.is_err()
+    }
+}
+
+test "string lengths count characters, not bytes" {
+    let s = schema_of("{\"maxLength\": 2, \"minLength\": 2}")
+    assert valid(s, "\"щё\"")
+    assert valid(s, "\"\u{1F600}a\"")
+    assert !valid(s, "\"abc\"")
+}
+
+test "patterns read as ECMA-262: ASCII classes, line terminators, \\u escapes" {
+    assert valid(schema_of("{\"pattern\": \"^\\\\d+$\"}"), "\"123\"")
+    assert !valid(schema_of("{\"pattern\": \"^\\\\d+$\"}"), "\"١٢٣\"")
+    assert !valid(schema_of("{\"pattern\": \"^\\\\w$\"}"), "\"é\"")
+    assert valid(schema_of("{\"pattern\": \"^\\\\s$\"}"), "\"\u{FEFF}\"")
+    assert !valid(schema_of("{\"pattern\": \"^.$\"}"), "\"\u{2028}\"")
+    assert valid(schema_of("{\"pattern\": \"^\\\\u0041\\\\cJ$\"}"), "\"A\\n\"")
+    assert valid(schema_of("{\"pattern\": \"^\\\\uD83D\\\\uDE00$\"}"), "\"\u{1F600}\"")
+    assert valid(schema_of("{\"pattern\": \"[\\\\d.]+\"}"), "\"v1.2\"")
+    // Unanchored, as ECMA-262 test() searches.
+    assert valid(schema_of("{\"pattern\": \"b\"}"), "\"abc\"")
+    assert ecma_to_engine("a.b\\.c[.]") == "a[^\\n\\r\\x{2028}\\x{2029}]b\\.c[.]"
+}
+
+test "formats assert only when asked" {
+    let off = schema_of("{\"format\": \"email\"}")
+    assert valid(off, "\"not an address\"")
+    let v = parse_json("{\"format\": \"email\"}") ?? std.json.Value.Null
+    let on = compile_with(v, [], Options { assert_formats: true }) ?? panic_schema()
+    assert on.is_valid(std.json.Value.Str { value: "a@b.example" })
+    assert !on.is_valid(std.json.Value.Str { value: "not an address" })
+    // Formats apply to strings only.
+    assert on.is_valid(std.json.Value.Number { value: std.json.Number { text: "1" } })
+    for name in ["date-time", "uuid", "ipv6", "idn-hostname", "uri-template"] { assert is_known_format(name) }
+    assert !is_known_format("color")
+    assert check_format([], "color", "anything")
+}
+
+test "uri references resolve as RFC 3986 section 5.4 says" {
+    let base = "http://a/b/c/d;p?q"
+    let cases = [
+        ("g:h", "g:h"), ("g", "http://a/b/c/g"), ("./g", "http://a/b/c/g"), ("g/", "http://a/b/c/g/"),
+        ("/g", "http://a/g"), ("//g", "http://g"), ("?y", "http://a/b/c/d;p?y"), ("g?y", "http://a/b/c/g?y"),
+        ("#s", "http://a/b/c/d;p?q#s"), ("g#s", "http://a/b/c/g#s"), ("g?y#s", "http://a/b/c/g?y#s"),
+        (";x", "http://a/b/c/;x"), ("g;x", "http://a/b/c/g;x"), ("", "http://a/b/c/d;p?q"),
+        (".", "http://a/b/c/"), ("./", "http://a/b/c/"), ("..", "http://a/b/"), ("../", "http://a/b/"),
+        ("../g", "http://a/b/g"), ("../..", "http://a/"), ("../../", "http://a/"), ("../../g", "http://a/g"),
+        ("../../../g", "http://a/g"), ("../../../../g", "http://a/g"), ("/./g", "http://a/g"),
+        ("/../g", "http://a/g"), ("g.", "http://a/b/c/g."), (".g", "http://a/b/c/.g"), ("g..", "http://a/b/c/g.."),
+        ("..g", "http://a/b/c/..g"), ("./../g", "http://a/b/g"), ("./g/.", "http://a/b/c/g/"),
+        ("g/./h", "http://a/b/c/g/h"), ("g/../h", "http://a/b/c/h"), ("g;x=1/./y", "http://a/b/c/g;x=1/y"),
+        ("g;x=1/../y", "http://a/b/c/y"),
+    ]
+    let wrong: Vec<str> = []
+    for c in cases {
+        let (r, want) = c
+        let got = resolve_uri(base, r)
+        if got != want { wrong.push("${r} -> ${got}, want ${want}") }
+    }
+    assert wrong.len() == 0
+    assert resolve_uri("urn:blood-jsonschema:root", "#/$$defs/a") == "urn:blood-jsonschema:root#/$$defs/a"
+    assert escape_token("a/b~c") == "a~1b~0c"
+    assert escape_token("пр/и") == "пр~1и"
+}
+
+// ---- Fuzzing ------------------------------------------------------------------------------
+
+priv const NUMBERS: [str; 12] = ["0", "1", "-1", "2", "1.5", "1e2", "0.0075", "-0", "1e400", "12345678901234567890", "3", "0.1"]
+priv const STRINGS: [str; 10] = ["", "a", "foo", "é", "a/b~c", "2026-12-29", "x@y.z", "\u{1F600}", "123", "  "]
+priv const KEYS: [str; 8] = ["a", "b", "foo", "bar", "", "a~b", "x/y", "é"]
+priv const KEYWORDS: [str; 42] = [
+    "type", "enum", "const", "minimum", "maximum", "exclusiveMinimum", "multipleOf", "minLength",
+    "maxLength", "pattern", "items", "prefixItems", "contains", "minContains", "maxContains",
+    "properties", "patternProperties", "additionalProperties", "required", "dependentRequired",
+    "dependentSchemas", "propertyNames", "allOf", "anyOf", "oneOf", "not", "if", "then", "else",
+    "unevaluatedItems", "unevaluatedProperties", "uniqueItems", "$$ref", "$$defs", "$$id", "$$anchor",
+    "$$dynamicRef", "$$dynamicAnchor", "format", "minProperties", "maxProperties", "minItems",
+]
+priv const REFS: [str; 6] = ["#", "#/$$defs/a", "#a", "#/properties/a", "#/items", "#/$$defs/a/not"]
+priv const PATTERNS: [str; 5] = ["^a", "\\d+", "[a-z]*$", "(", "é|b"]
+priv const TYPES: [str; 7] = ["null", "boolean", "object", "array", "number", "string", "integer"]
+
+priv fn gen_value(mut t: std.Tape, depth: u64) -> std.json.Value {
+    let k = if depth >= 3 { t.pick(4) } else { t.pick(6) }
+    if k == 0 { return std.json.Value.Null }
+    if k == 1 { return std.json.Value.Bool { value: t.pick(2) == 1 } }
+    if k == 2 { return std.json.Value.Number { value: std.json.Number { text: NUMBERS[t.pick(NUMBERS.len())] } } }
+    if k == 3 { return std.json.Value.Str { value: STRINGS[t.pick(STRINGS.len())] } }
+    if k == 4 {
+        let items: Vec<std.json.Value> = []
+        for _ in 0u64..t.pick(4) { items.push(gen_value(mut t, depth + 1)) }
+        return std.json.Value.List { items: to_buf(items) }
+    }
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for _ in 0u64..t.pick(4) {
+        keys.push(KEYS[t.pick(KEYS.len())].clone())
+        values.push(gen_value(mut t, depth + 1))
+    }
+    std.json.Value.Object { keys: to_buf(keys), values: to_buf(values) }
+}
+
+priv fn gen_schema(mut t: std.Tape, depth: u64) -> std.json.Value {
+    if depth >= 4 || t.pick(5) == 0 { return std.json.Value.Bool { value: t.pick(2) == 1 } }
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for _ in 0u64..t.pick(4) {
+        let k = KEYWORDS[t.pick(KEYWORDS.len())]
+        let v = gen_keyword_value(mut t, k, depth)
+        keys.push(k)
+        values.push(v)
+    }
+    std.json.Value.Object { keys: to_buf(keys), values: to_buf(values) }
+}
+
+priv fn schema_map(mut t: std.Tape, depth: u64) -> std.json.Value {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for _ in 0u64..t.pick(3) {
+        keys.push(KEYS[t.pick(KEYS.len())].clone())
+        values.push(gen_schema(mut t, depth + 1))
+    }
+    std.json.Value.Object { keys: to_buf(keys), values: to_buf(values) }
+}
+
+priv fn gen_keyword_value(mut t: std.Tape, k: str, depth: u64) -> std.json.Value {
+    // Mostly a fitting value, sometimes anything at all.
+    if t.pick(8) == 0 { return gen_value(mut t, 2) }
+    if k == "type" { return std.json.Value.Str { value: TYPES[t.pick(TYPES.len())] } }
+    if k == "enum" || k == "required" || k == "prefixItems" || k == "allOf" || k == "anyOf" || k == "oneOf" {
+        let items: Vec<std.json.Value> = []
+        for _ in 0u64..(1 + t.pick(3)) {
+            items.push(if k == "enum" { gen_value(mut t, 2) } else if k == "required" { std.json.Value.Str { value: KEYS[t.pick(KEYS.len())] } } else { gen_schema(mut t, depth + 1) })
+        }
+        return std.json.Value.List { items: to_buf(items) }
+    }
+    if k == "const" { return gen_value(mut t, 1) }
+    if k == "pattern" { return std.json.Value.Str { value: PATTERNS[t.pick(PATTERNS.len())] } }
+    if k == "$$ref" || k == "$$dynamicRef" { return std.json.Value.Str { value: REFS[t.pick(REFS.len())] } }
+    if k == "$$id" { return std.json.Value.Str { value: if t.pick(2) == 0 { "https://example.com/s" } else { "inner" } } }
+    if k == "$$anchor" || k == "$$dynamicAnchor" { return std.json.Value.Str { value: "a" } }
+    if k == "format" { return std.json.Value.Str { value: if t.pick(2) == 0 { "email" } else { "date" } } }
+    if k == "uniqueItems" { return std.json.Value.Bool { value: t.pick(2) == 1 } }
+    if k == "properties" || k == "patternProperties" || k == "$$defs" || k == "dependentSchemas" { return schema_map(mut t, depth) }
+    if k == "dependentRequired" {
+        let names: Vec<std.json.Value> = [std.json.Value.Str { value: KEYS[t.pick(KEYS.len())] }]
+        return std.json.Value.Object { keys: to_buf([KEYS[t.pick(KEYS.len())]]), values: to_buf([std.json.Value.List { items: to_buf(names) }]) }
+    }
+    if k == "minimum" || k == "maximum" || k == "exclusiveMinimum" || k == "multipleOf" {
+        return std.json.Value.Number { value: std.json.Number { text: NUMBERS[t.pick(NUMBERS.len())] } }
+    }
+    if k.starts_with("min") || k.starts_with("max") {
+        return std.json.Value.Number { value: std.json.Number { text: "${t.pick(4)}" } }
+    }
+    gen_schema(mut t, depth + 1)
+}
+
+test "any schema, any instance: compiles or is refused, validates without trapping" (seed: u64, mut t: std.Tape) {
+    let schema = gen_schema(mut t, 0)
+    let r = try compile_with(schema, [], Options { max_steps: 20000, max_errors: 4, assert_formats: t.pick(2) == 1 })
+    match move r {
+        // A refusal always says why.
+        .Err(e) => assert !"${e}".is_empty(),
+        .Ok(s) => {
+            for _ in 0u64..3 {
+                let inst = gen_value(mut t, 0)
+                let rep = s.validate(inst)
+                assert s.is_valid(inst) == rep.valid
+                assert rep.valid == rep.errors.is_empty()
+                assert rep.errors.len() <= 4
+            }
+        }
+    }
+}
+
+/// Equality the slow, obvious way, for objects without repeated keys.
+priv fn same(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        std.json.Value.Null => b.is_null(),
+        std.json.Value.Bool { value } => match b { std.json.Value.Bool { value: w } => value == w, _ => false },
+        std.json.Value.Str { value } => match b { std.json.Value.Str { value: w } => value == w, _ => false },
+        std.json.Value.Number { value } => match b {
+            std.json.Value.Number { value: w } => {
+                let x = try Num.parse(value.text)
+                let y = try Num.parse(w.text)
+                match x {
+                    .Ok(p) => match y { .Ok(q) => p.cmp(q) == 0, .Err(_) => false },
+                    .Err(_) => match y { .Ok(_) => false, .Err(_) => value.text == w.text },
+                }
+            }
+            _ => false,
+        },
+        std.json.Value.List { items } => match b {
+            std.json.Value.List { items: other } => {
+                if items.len() != other.len() { return false }
+                for i in 0u64..items.len() {
+                    if !same(items[i], other[i]) { return false }
+                }
+                true
+            }
+            _ => false,
+        },
+        std.json.Value.Object { keys, values } => match b {
+            std.json.Value.Object { keys: ok, values: ov } => {
+                if keys.len() != ok.len() { return false }
+                for i in 0u64..keys.len() {
+                    let j = loop (k: u64 = 0) {
+                        if k == ok.len() || ok[k] == keys[i] { break k }
+                        continue(k + 1)
+                    }
+                    if j == ok.len() || !same(values[i], ov[j]) { return false }
+                }
+                true
+            }
+            _ => false,
+        },
+    }
+}
+
+test "equality by canonical text is equality by structure" (seed: u64, mut t: std.Tape) {
+    let a = gen_value(mut t, 0)
+    let b = if t.pick(3) == 0 { a.clone() } else { gen_value(mut t, 0) }
+    assert json_equal(a, a)
+    assert json_equal(a, b) == json_equal(b, a)
+    // Objects that repeat a key have no structural answer; parse_json refuses them anyway.
+    if first_repeat(a).is_none() && first_repeat(b).is_none() {
+        assert json_equal(a, b) == same(a, b)
+    }
+}
+
+test "numbers order like their decimal values" (seed: u64, mut t: std.Tape) {
+    let x = Num.parse(NUMBERS[t.pick(NUMBERS.len())]) ?? Num { neg: false, digits: [], exp: 0 }
+    let y = Num.parse(NUMBERS[t.pick(NUMBERS.len())]) ?? Num { neg: false, digits: [], exp: 0 }
+    assert x.cmp(y) == 0 - y.cmp(x)
+    assert (x.cmp(y) == 0) == (x == y)
+}

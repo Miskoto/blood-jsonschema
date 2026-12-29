@@ -1,0 +1,829 @@
+/// `format` checks, used when `Options.assert_formats` is set or the dialect lists the
+/// format-assertion vocabulary. Unknown formats pass.
+namespace jsonschema
+
+/// Formats that need the Unicode tables in `Kit`.
+priv fn needs_kit(name: str) -> bool {
+    name == "hostname" || name == "idn-hostname" || name == "email" || name == "idn-email"
+}
+
+/// Formats this library checks.
+pub fn is_known_format(name: str) -> bool {
+    name == "date" || name == "time" || name == "date-time" || name == "duration" || name == "email"
+        || name == "idn-email" || name == "hostname" || name == "idn-hostname" || name == "ipv4" || name == "ipv6"
+        || name == "uuid" || name == "uri" || name == "uri-reference" || name == "iri" || name == "iri-reference"
+        || name == "uri-template" || name == "json-pointer" || name == "relative-json-pointer" || name == "regex"
+}
+
+/// Unicode classes for host names, compiled once per schema that asserts such a format.
+priv const K_MARK_T: u64 = 0
+priv const K_ALLOWED: u64 = 1
+priv const K_GREEK: u64 = 2
+priv const K_HEBREW: u64 = 3
+priv const K_KANA_HAN: u64 = 4
+priv const K_RTL: u64 = 5
+priv const K_JOINING: u64 = 6
+priv const K_LETTER: u64 = 7
+
+priv fn build_kit() -> Vec<regex.Matcher> fails { jsonschema.Error } {
+    let pats = [
+        "^[\\p{Mn}\\p{Me}]$",
+        "^[\\p{L}\\p{Mn}\\p{Mc}\\p{Nd}]$",
+        "^\\p{Greek}$",
+        "^\\p{Hebrew}$",
+        "^[\\p{Hiragana}\\p{Katakana}\\p{Han}]$",
+        "^[\\p{Hebrew}\\p{Arabic}\\p{Syriac}\\p{Thaana}\\p{Nko}\\p{Samaritan}\\p{Mandaic}\\p{Adlam}\\p{Hanifi_Rohingya}]$",
+        "^[\\p{Arabic}\\p{Syriac}\\p{Nko}\\p{Mongolian}\\p{Mandaic}\\p{Manichaean}\\p{Adlam}\\p{Hanifi_Rohingya}\\p{Phags_Pa}\\p{Sogdian}\\p{Psalter_Pahlavi}]$",
+        "^\\p{L}$",
+    ]
+    let out: Vec<regex.Matcher> = []
+    for p in pats {
+        let r = try regex.Matcher.compile(p, regex.CompileOptions { budget: regex.BudgetMode.Runtime })
+        match move r {
+            .Ok(m) => out.push(m),
+            .Err(_) => fail jsonschema.Error.new(.Unsupported, "Unicode class ${p}"),
+        }
+    }
+    out
+}
+
+priv fn kit_has(kit: Vec<regex.Matcher>, k: u64, ch: str) -> bool {
+    k < kit.len() && regex.is_match(kit[k], ch)
+}
+
+pub fn check_format(kit: Vec<regex.Matcher>, name: str, v: str) -> bool {
+    if name == "date" { return is_date(v) }
+    if name == "time" { return is_time(v) }
+    if name == "date-time" { return is_date_time(v) }
+    if name == "duration" { return is_duration(v) }
+    if name == "email" { return is_mailbox(kit, v, false) }
+    if name == "idn-email" { return is_mailbox(kit, v, true) }
+    if name == "hostname" { return is_hostname(kit, v) }
+    if name == "idn-hostname" { return is_idn_hostname(kit, v) }
+    if name == "ipv4" { return is_ipv4(v) }
+    if name == "ipv6" { return is_ipv6(v) }
+    if name == "uuid" { return is_uuid(v) }
+    if name == "json-pointer" { return is_json_pointer(v) }
+    if name == "relative-json-pointer" { return is_relative_json_pointer(v) }
+    if name == "uri" { return is_uri_like(v, false, true) }
+    if name == "uri-reference" { return is_uri_like(v, false, false) }
+    if name == "iri" { return is_uri_like(v, true, true) }
+    if name == "iri-reference" { return is_uri_like(v, true, false) }
+    if name == "uri-template" { return is_uri_template(v) }
+    if name == "regex" { return is_ecma_regex(v) }
+    true
+}
+
+/// A string split into scalars: code points and the text of each.
+priv struct Chars {
+    codes: Vec<u32> = []
+    text: Vec<str> = []
+}
+
+priv fn chars_of(v: str) -> Chars {
+    let out = Chars {}
+    let i = 0u64
+    while i < v.len() {
+        let n = std.text.scalar_len(v.byte(i))
+        out.codes.push(std.text.scalar_at(v, i))
+        out.text.push(v[i..(i + n)].clone())
+        i = i + n
+    }
+    out
+}
+
+priv fn join_range(c: Chars, from: u64, to: u64) -> str {
+    let out = ""
+    for i in from..to { out.push(c.text[i]) }
+    out
+}
+
+priv fn ascii_lower(v: str) -> str {
+    let out = ""
+    let start = 0u64
+    for i in 0u64..v.len() {
+        let b = v.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push(v[start..i])
+            out.push(LOWER[(b - 65).to_u64()..((b - 64).to_u64())])
+            start = i + 1
+        }
+    }
+    out.push(v[start..v.len()])
+    out
+}
+
+priv const LOWER: str = "abcdefghijklmnopqrstuvwxyz"
+
+priv fn digits_at(v: str, at: u64, count: u64) -> Option<u64> {
+    if at + count > v.len() { return Option<u64>.None }
+    let n = 0u64
+    for i in at..(at + count) {
+        let b = v.byte(i)
+        if b < 48 || b > 57 { return Option<u64>.None }
+        n = n * 10 + (b - 48).to_u64()
+    }
+    .Some(n)
+}
+
+priv fn is_digit_byte(b: u8) -> bool { b >= 48 && b <= 57 }
+
+priv fn is_leap(y: u64) -> bool { (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 }
+
+/// RFC 3339 full-date: `2026-12-29`.
+priv fn is_date(v: str) -> bool {
+    if v.len() != 10 || v.byte(4) != 45 || v.byte(7) != 45 { return false }
+    let y = digits_at(v, 0, 4) ?? return false
+    let m = digits_at(v, 5, 2) ?? return false
+    let d = digits_at(v, 8, 2) ?? return false
+    if m < 1 || m > 12 || d < 1 { return false }
+    let days = [31u64, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    let max = if m == 2 && is_leap(y) { 29u64 } else { days[m - 1] }
+    d <= max
+}
+
+/// RFC 3339 full-time: `23:59:60.5+01:00`. A leap second is accepted only at 23:59 UTC.
+priv fn is_time(v: str) -> bool {
+    if v.len() < 9 || v.byte(2) != 58 || v.byte(5) != 58 { return false }
+    let h = digits_at(v, 0, 2) ?? return false
+    let mi = digits_at(v, 3, 2) ?? return false
+    let se = digits_at(v, 6, 2) ?? return false
+    if h > 23 || mi > 59 || se > 60 { return false }
+    let i = 8u64
+    if i < v.len() && v.byte(i) == 46 {
+        i = i + 1
+        let start = i
+        while i < v.len() && is_digit_byte(v.byte(i)) { i = i + 1 }
+        if i == start { return false }
+    }
+    if i >= v.len() { return false }
+    let z = v.byte(i)
+    let off_min = 0i64
+    if z == 90 || z == 122 {
+        if i + 1 != v.len() { return false }
+    } else if z == 43 || z == 45 {
+        if i + 6 != v.len() || v.byte(i + 3) != 58 { return false }
+        let oh = digits_at(v, i + 1, 2) ?? return false
+        let om = digits_at(v, i + 4, 2) ?? return false
+        if oh > 23 || om > 59 { return false }
+        off_min = (oh * 60 + om).to_i64()
+        if z == 45 { off_min = 0 - off_min }
+    } else {
+        return false
+    }
+    if se == 60 {
+        let utc = (h * 60 + mi).to_i64() - off_min
+        let wrapped = ((utc % 1440) + 1440) % 1440
+        return wrapped == 23 * 60 + 59
+    }
+    true
+}
+
+priv fn is_date_time(v: str) -> bool {
+    if v.len() < 20 { return false }
+    let t = v.byte(10)
+    if t != 84 && t != 116 { return false }
+    is_date(v[0..10]) && is_time(v[11..v.len()])
+}
+
+/// RFC 3339 appendix A: `P1Y2M3DT4H5M6S`, `PT36H`, `P2W`. Units in order without gaps, weeks
+/// alone, whole numbers only.
+priv fn is_duration(v: str) -> bool {
+    if v.len() < 2 || v.byte(0) != 80 { return false }
+    let i = 1u64
+    let in_time = false
+    let any = false
+    let time_any = false
+    let last = 0u64
+    let weeks = false
+    while i < v.len() {
+        if v.byte(i) == 84 {
+            if in_time { return false }
+            in_time = true
+            last = 0
+            i = i + 1
+            if i == v.len() { return false }
+            continue
+        }
+        let start = i
+        while i < v.len() && is_digit_byte(v.byte(i)) { i = i + 1 }
+        if i == start || i == v.len() { return false }
+        let u = v.byte(i)
+        // Date: Y=1 M=2 D=3; time: H=1 M=2 S=3; W stands alone.
+        let rank = if !in_time {
+            if u == 89 { 1u64 } else if u == 77 { 2u64 } else if u == 68 { 3u64 } else if u == 87 { 9u64 } else { return false }
+        } else {
+            if u == 72 { 1u64 } else if u == 77 { 2u64 } else if u == 83 { 3u64 } else { return false }
+        }
+        if rank == 9 {
+            if any || i + 1 != v.len() { return false }
+            weeks = true
+        } else {
+            if weeks { return false }
+            if last != 0 && rank != last + 1 { return false }
+            if last == 0 && any && !in_time { return false }
+            last = rank
+        }
+        any = true
+        if in_time { time_any = true }
+        i = i + 1
+    }
+    if in_time && !time_any { return false }
+    any
+}
+
+priv fn is_ipv4(v: str) -> bool {
+    let parts = v.split(".")
+    if parts.len() != 4 { return false }
+    for p in parts {
+        if p.len() == 0 || p.len() > 3 { return false }
+        if p.len() > 1 && p.byte(0) == 48 { return false }
+        let n = digits_at(p, 0, p.len()) ?? return false
+        if n > 255 { return false }
+    }
+    true
+}
+
+priv fn is_hex(b: u8) -> bool { (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102) }
+
+priv fn is_ipv6(v: str) -> bool {
+    if v.len() < 2 { return false }
+    // An embedded IPv4 tail stands for the last two groups.
+    let body = v.clone()
+    let last_colon = loop (k: u64 = v.len()) {
+        if k == 0 { break v.len() }
+        if v.byte(k - 1) == 58 { break k - 1 }
+        continue(k - 1)
+    }
+    if last_colon < v.len() {
+        let tail = v[(last_colon + 1)..v.len()]
+        if tail.contains(".") {
+            if !is_ipv4(tail) { return false }
+            body = "${v[0..(last_colon + 1)]}0:0"
+        }
+    }
+    let double = try body.find("::")
+    let groups = body.split(":")
+    let count = 0u64
+    let empties = 0u64
+    for k in 0u64..groups.len() {
+        let g = groups[k]
+        if g.len() == 0 {
+            empties = empties + 1
+            continue
+        }
+        if g.len() > 4 { return false }
+        for i in 0u64..g.len() {
+            if !is_hex(g.byte(i)) { return false }
+        }
+        count = count + 1
+    }
+    if double is .Ok(at) {
+        if body[(at + 2)..body.len()].contains("::") { return false }
+        let allowed = if body == "::" { 3u64 } else if at == 0 || at + 2 == body.len() { 2u64 } else { 1u64 }
+        if empties != allowed { return false }
+        count < 8
+    } else {
+        empties == 0 && count == 8
+    }
+}
+
+priv fn is_uuid(v: str) -> bool {
+    if v.len() != 36 { return false }
+    for i in 0u64..36 {
+        let b = v.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != 45 { return false }
+        } else if !is_hex(b) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_json_pointer(v: str) -> bool {
+    if v.is_empty() { return true }
+    if v.byte(0) != 47 { return false }
+    for i in 0u64..v.len() {
+        if v.byte(i) == 126 {
+            if i + 1 >= v.len() { return false }
+            let n = v.byte(i + 1)
+            if n != 48 && n != 49 { return false }
+        }
+    }
+    true
+}
+
+/// draft-handrews-relative-json-pointer: `0`, `1/a/b`, `2#`.
+priv fn is_relative_json_pointer(v: str) -> bool {
+    if v.is_empty() || !is_digit_byte(v.byte(0)) { return false }
+    let i = 1u64
+    if v.byte(0) != 48 {
+        while i < v.len() && is_digit_byte(v.byte(i)) { i = i + 1 }
+    }
+    let rest = v[i..v.len()]
+    rest == "#" || is_json_pointer(rest)
+}
+
+// ---- Host names -------------------------------------------------------------------------
+
+/// RFC 1123 host name in ASCII, with each `xn--` A-label decoded and checked as IDNA2008 would.
+priv fn is_hostname(kit: Vec<regex.Matcher>, v: str) -> bool {
+    if v.is_empty() || v.len() > 253 { return false }
+    let labels: Vec<Chars> = []
+    for label in v.split(".") {
+        if label.len() == 0 || label.len() > 63 { return false }
+        if label.byte(0) == 45 || label.byte(label.len() - 1) == 45 { return false }
+        for i in 0u64..label.len() {
+            let b = label.byte(i)
+            if !(is_alpha(b) || is_digit_byte(b) || b == 45) { return false }
+        }
+        let lower = ascii_lower(label)
+        if lower.starts_with("xn--") {
+            let u = a_label(kit, lower) ?? return false
+            labels.push(u)
+        } else {
+            labels.push(chars_of(label))
+        }
+    }
+    bidi_ok(kit, labels)
+}
+
+/// The U-label an A-label (`xn--...`, lower case) stands for, if it is a valid one: decodes,
+/// holds a non-ASCII character, re-encodes to itself, and passes the IDNA checks.
+priv fn a_label(kit: Vec<regex.Matcher>, lower: str) -> Option<Chars> {
+    let decoded: Option<str> = try std.url.punycode_decode(lower[4..lower.len()])
+    let u = decoded ?? return Option<Chars>.None
+    let ascii_only = loop (k: u64 = 0) {
+        if k == u.len() { break true }
+        if u.byte(k) >= 128 { break false }
+        continue(k + 1)
+    }
+    if ascii_only { return Option<Chars>.None }
+    let back: Option<str> = try std.url.domain_to_ascii_with(u, std.url.IdnaOptions { use_std3_ascii_rules: true })
+    if (back ?? "") != lower { return Option<Chars>.None }
+    let c = chars_of(u)
+    if !u_label_ok(kit, c) { return Option<Chars>.None }
+    .Some(c)
+}
+
+/// UTS #46 processing (mapping, normalisation, Punycode, lengths, hyphens), then the IDNA2008
+/// rules UTS #46 leaves out: allowed characters, CONTEXTJ, CONTEXTO and the Bidi rule.
+priv fn is_idn_hostname(kit: Vec<regex.Matcher>, v: str) -> bool {
+    let mapped: Option<str> = try std.url.domain_to_ascii_with(v, std.url.IdnaOptions { use_std3_ascii_rules: true })
+    let ascii = mapped ?? return false
+    if ascii.is_empty() || ascii.ends_with(".") { return false }
+    let labels: Vec<Chars> = []
+    for label in ascii.split(".") {
+        if label.starts_with("xn--") {
+            let decoded: Option<str> = try std.url.punycode_decode(label[4..label.len()])
+            let u = decoded ?? return false
+            let c = chars_of(u)
+            if !u_label_ok(kit, c) { return false }
+            labels.push(c)
+        } else {
+            labels.push(chars_of(label))
+        }
+    }
+    bidi_ok(kit, labels)
+}
+
+/// Canonical_Combining_Class=Virama (9), for the ZERO WIDTH JOINER rules.
+priv fn is_virama(c: u32) -> bool {
+    let list = [0x094Du32, 0x09CD, 0x0A4D, 0x0ACD, 0x0B4D, 0x0BCD, 0x0C4D, 0x0CCD, 0x0D3B, 0x0D3C, 0x0D4D, 0x0DCA,
+        0x0E3A, 0x0EBA, 0x0F84, 0x1039, 0x103A, 0x1714, 0x1715, 0x1734, 0x17D2, 0x1A60, 0x1B44, 0x1BAA, 0x1BAB,
+        0x1BF2, 0x1BF3, 0x2D7F, 0xA806, 0xA82C, 0xA8C4, 0xA953, 0xA9C0, 0xAAF6, 0xABED, 0x10A3F, 0x11046,
+        0x11070, 0x1107F, 0x110B9, 0x11133, 0x11134, 0x111C0, 0x11235, 0x112EA, 0x1134D, 0x11442, 0x114C2,
+        0x115BF, 0x1163F, 0x116B6, 0x1172B, 0x11839, 0x1193D, 0x1193E, 0x119E0, 0x11A34, 0x11A47, 0x11A99,
+        0x11C3F, 0x11D44, 0x11D45, 0x11D97, 0x11F41, 0x11F42]
+    for v in list {
+        if v == c { return true }
+    }
+    false
+}
+
+/// RFC 5892 §2.6 exceptions: DISALLOWED although their category would allow them.
+priv fn is_disallowed_exception(c: u32) -> bool {
+    c == 0x0640 || c == 0x07FA || c == 0x302E || c == 0x302F || (c >= 0x3031 && c <= 0x3035) || c == 0x303B
+}
+
+/// RFC 5892 §2.6 exceptions: PVALID although their category would not allow them.
+priv fn is_pvalid_exception(c: u32) -> bool {
+    c == 0x00DF || c == 0x03C2 || c == 0x06FD || c == 0x06FE || c == 0x0F0B || c == 0x3007
+}
+
+/// One U-label against IDNA2008 (RFC 5891 §5.4, RFC 5892): letters, marks and digits only,
+/// and the contextual rules of RFC 5892 appendix A.
+priv fn u_label_ok(kit: Vec<regex.Matcher>, c: Chars) -> bool {
+    let n = c.codes.len()
+    if n == 0 { return false }
+    if kit_has(kit, K_MARK_T, c.text[0]) { return false }
+    let arabic_indic = false
+    let extended = false
+    let kana_han = false
+    for i in 0u64..n {
+        let x = c.codes[i]
+        if x >= 0x0660 && x <= 0x0669 { arabic_indic = true }
+        if x >= 0x06F0 && x <= 0x06F9 { extended = true }
+        if x != 0x30FB && kit_has(kit, K_KANA_HAN, c.text[i]) { kana_han = true }
+    }
+    if arabic_indic && extended { return false }
+    for i in 0u64..n {
+        let x = c.codes[i]
+        if is_disallowed_exception(x) { return false }
+        if is_pvalid_exception(x) || x == 0x2D { continue }
+        if x == 0x00B7 {
+            if !(i > 0 && c.codes[i - 1] == 0x6C && i + 1 < n && c.codes[i + 1] == 0x6C) { return false }
+        } else if x == 0x0375 {
+            if !(i + 1 < n && kit_has(kit, K_GREEK, c.text[i + 1])) { return false }
+        } else if x == 0x05F3 || x == 0x05F4 {
+            if !(i > 0 && kit_has(kit, K_HEBREW, c.text[i - 1])) { return false }
+        } else if x == 0x30FB {
+            if !kana_han { return false }
+        } else if x == 0x200D {
+            if !(i > 0 && is_virama(c.codes[i - 1])) { return false }
+        } else if x == 0x200C {
+            if !(i > 0 && is_virama(c.codes[i - 1])) && !zwnj_joins(kit, c, i) { return false }
+        } else if !kit_has(kit, K_ALLOWED, c.text[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// RFC 5892 A.1: a ZERO WIDTH NON-JOINER between joining letters (transparent marks skipped).
+priv fn zwnj_joins(kit: Vec<regex.Matcher>, c: Chars, at: u64) -> bool {
+    let before = loop (k: u64 = at) {
+        if k == 0 { break false }
+        let t = c.text[k - 1]
+        if kit_has(kit, K_MARK_T, t) { continue(k - 1) }
+        break kit_has(kit, K_JOINING, t) && kit_has(kit, K_LETTER, t)
+    }
+    let after = loop (k: u64 = at + 1) {
+        if k >= c.codes.len() { break false }
+        let t = c.text[k]
+        if kit_has(kit, K_MARK_T, t) { continue(k + 1) }
+        break kit_has(kit, K_JOINING, t) && kit_has(kit, K_LETTER, t)
+    }
+    before && after
+}
+
+/// Bidi classes, as far as the Bidi rule needs them.
+priv const B_L: u8 = 0
+priv const B_R: u8 = 1
+priv const B_AN: u8 = 2
+priv const B_EN: u8 = 3
+priv const B_NSM: u8 = 4
+priv const B_OTHER: u8 = 5
+
+priv fn bidi_class(kit: Vec<regex.Matcher>, x: u32, t: str) -> u8 {
+    if (x >= 0x30 && x <= 0x39) || (x >= 0x06F0 && x <= 0x06F9) { return B_EN }
+    if (x >= 0x0660 && x <= 0x0669) || x == 0x066B || x == 0x066C || (x >= 0x0600 && x <= 0x0605) || x == 0x06DD { return B_AN }
+    if kit_has(kit, K_MARK_T, t) { return B_NSM }
+    // Hyphen is ES; the joiners are BN.
+    if x == 0x2D || x == 0x200C || x == 0x200D { return B_OTHER }
+    if kit_has(kit, K_RTL, t) { return B_R }
+    B_L
+}
+
+/// RFC 5893 §2, applied when some label holds a right-to-left character.
+priv fn bidi_ok(kit: Vec<regex.Matcher>, labels: Vec<Chars>) -> bool {
+    let classes: Vec<Vec<u8>> = []
+    let bidi_domain = false
+    for l in labels {
+        let row: Vec<u8> = []
+        for i in 0u64..l.codes.len() {
+            let b = bidi_class(kit, l.codes[i], l.text[i])
+            if b == B_R || b == B_AN { bidi_domain = true }
+            row.push(b)
+        }
+        classes.push(row)
+    }
+    if !bidi_domain { return true }
+    for row in classes {
+        if row.len() == 0 { continue }
+        if row[0] != B_L && row[0] != B_R { return false }
+        let rtl = row.contains(B_R) || row.contains(B_AN)
+        let last = loop (k: u64 = row.len()) {
+            if k == 0 { break B_NSM }
+            if row[k - 1] == B_NSM { continue(k - 1) }
+            break row[k - 1]
+        }
+        if rtl {
+            if row.contains(B_L) { return false }
+            if !(last == B_R || last == B_EN || last == B_AN) { return false }
+            if row.contains(B_EN) && row.contains(B_AN) { return false }
+        } else {
+            if !(last == B_L || last == B_EN) { return false }
+        }
+    }
+    true
+}
+
+// ---- E-mail -----------------------------------------------------------------------------
+
+priv fn is_atext(c: u32) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 33 || (c >= 35 && c <= 39)
+        || c == 42 || c == 43 || c == 45 || c == 47 || c == 61 || c == 63 || (c >= 94 && c <= 96) || (c >= 123 && c <= 126)
+}
+
+/// RFC 5321 Mailbox; `idn` widens it to RFC 6531 (UTF-8 local parts, IDN domains).
+priv fn is_mailbox(kit: Vec<regex.Matcher>, v: str, idn: bool) -> bool {
+    let c = chars_of(v)
+    let n = c.codes.len()
+    if n == 0 { return false }
+    let at = 0u64
+    if c.codes[0] == 34 {
+        let i = 1u64
+        let closed = false
+        while i < n {
+            let x = c.codes[i]
+            if x == 34 {
+                closed = true
+                i = i + 1
+                break
+            }
+            if x == 92 {
+                i = i + 1
+                if i >= n { return false }
+                let y = c.codes[i]
+                if !((y >= 32 && y <= 126) || (idn && y >= 0x80)) { return false }
+            } else if !(x == 32 || x == 33 || (x >= 35 && x <= 91) || (x >= 93 && x <= 126) || (idn && x >= 0x80)) {
+                return false
+            }
+            i = i + 1
+        }
+        if !closed || i >= n || c.codes[i] != 64 { return false }
+        at = i
+    } else {
+        at = loop (k: u64 = 0) {
+            if k == n { break n }
+            if c.codes[k] == 64 { break k }
+            continue(k + 1)
+        }
+        if at == n || at == 0 { return false }
+        if c.codes[0] == 46 || c.codes[at - 1] == 46 { return false }
+        for i in 0u64..at {
+            let x = c.codes[i]
+            if x == 46 {
+                if c.codes[i + 1] == 46 { return false }
+            } else if !(is_atext(x) || (idn && x >= 0x80)) {
+                return false
+            }
+        }
+    }
+    if at + 1 >= n { return false }
+    let domain = join_range(c, at + 1, n)
+    if domain.starts_with("[") {
+        if !domain.ends_with("]") || domain.len() < 3 { return false }
+        let inner = domain[1..(domain.len() - 1)]
+        if inner.len() > 5 && ascii_lower(inner[0..5]) == "ipv6:" { return is_ipv6(inner[5..inner.len()]) }
+        return is_ipv4(inner)
+    }
+    if idn { is_idn_hostname(kit, domain) } else { is_hostname(kit, domain) }
+}
+
+// ---- URIs and IRIs ----------------------------------------------------------------------
+
+priv fn is_ascii_alpha(c: u32) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+
+priv fn is_ascii_digit(c: u32) -> bool { c >= 48 && c <= 57 }
+
+priv fn is_hex_code(c: u32) -> bool { is_ascii_digit(c) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) }
+
+/// RFC 3987 ucschar.
+priv fn is_ucschar(c: u32) -> bool {
+    if (c >= 0xA0 && c <= 0xD7FF) || (c >= 0xF900 && c <= 0xFDCF) || (c >= 0xFDF0 && c <= 0xFFEF) { return true }
+    if c >= 0x10000 && c <= 0xDFFFF { return (c % 0x10000) <= 0xFFFD }
+    c >= 0xE1000 && c <= 0xEFFFD
+}
+
+/// RFC 3987 iprivate.
+priv fn is_iprivate(c: u32) -> bool {
+    (c >= 0xE000 && c <= 0xF8FF) || (c >= 0xF0000 && c <= 0xFFFFD) || (c >= 0x100000 && c <= 0x10FFFD)
+}
+
+priv fn is_unreserved(c: u32, iri: bool) -> bool {
+    is_ascii_alpha(c) || is_ascii_digit(c) || c == 45 || c == 46 || c == 95 || c == 126 || (iri && is_ucschar(c))
+}
+
+priv fn is_sub_delim(c: u32) -> bool {
+    c == 33 || c == 36 || (c >= 38 && c <= 44) || c == 59 || c == 61
+}
+
+/// Is `cs[i]` a percent-encoded triplet start? Then it covers three positions.
+priv fn pct_at(cs: Vec<u32>, i: u64) -> bool {
+    cs[i] == 37 && i + 2 < cs.len() && is_hex_code(cs[i + 1]) && is_hex_code(cs[i + 2])
+}
+
+/// Every position in from..to is `pchar` (plus `extra` characters), with whole `%XX` triplets.
+priv fn all_pchar(cs: Vec<u32>, from: u64, to: u64, iri: bool, extra: str, private: bool) -> bool {
+    let i = from
+    while i < to {
+        let c = cs[i]
+        if c == 37 {
+            if !(i + 2 < to && is_hex_code(cs[i + 1]) && is_hex_code(cs[i + 2])) { return false }
+            i = i + 3
+            continue
+        }
+        let ok = is_unreserved(c, iri) || is_sub_delim(c) || c == 58 || c == 64 || (private && is_iprivate(c))
+            || (c < 128 && extra.contains(LATIN[c.to_u64()..(c.to_u64() + 1)]))
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// ASCII characters by code, for `contains` on a one-character slice.
+priv const LATIN: str = "\u{0}\u{1}\u{2}\u{3}\u{4}\u{5}\u{6}\u{7}\u{8}\u{9}\u{a}\u{b}\u{c}\u{d}\u{e}\u{f}\u{10}\u{11}\u{12}\u{13}\u{14}\u{15}\u{16}\u{17}\u{18}\u{19}\u{1a}\u{1b}\u{1c}\u{1d}\u{1e}\u{1f} !\"#$$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\u{7f}"
+
+priv fn find_code(cs: Vec<u32>, from: u64, to: u64, want: u32) -> u64 {
+    loop (k: u64 = from) {
+        if k >= to { break to }
+        if cs[k] == want { break k }
+        continue(k + 1)
+    }
+}
+
+/// RFC 3986 URI / URI-reference, or RFC 3987 IRI / IRI-reference with `iri`.
+priv fn is_uri_like(v: str, iri: bool, absolute: bool) -> bool {
+    let c = chars_of(v)
+    let cs = c.codes
+    let n = cs.len()
+    // A scheme: a letter, then letters, digits, + - ., before the first : / ? #.
+    let colon = loop (k: u64 = 0) {
+        if k == n { break n }
+        let x = cs[k]
+        if x == 58 || x == 47 || x == 63 || x == 35 { break k }
+        continue(k + 1)
+    }
+    let has_scheme = colon < n && cs[colon] == 58 && colon > 0 && is_ascii_alpha(cs[0]) && loop (k: u64 = 1) {
+        if k == colon { break true }
+        let x = cs[k]
+        if !(is_ascii_alpha(x) || is_ascii_digit(x) || x == 43 || x == 45 || x == 46) { break false }
+        continue(k + 1)
+    }
+    if absolute && !has_scheme { return false }
+    let start = if has_scheme { colon + 1 } else { 0u64 }
+    let hash = find_code(cs, start, n, 35)
+    let q = find_code(cs, start, hash, 63)
+    if hash < n && !all_pchar(cs, hash + 1, n, iri, "/?", false) { return false }
+    if q < hash && !all_pchar(cs, q + 1, hash, iri, "/?", iri) { return false }
+    let path_from = start
+    if start + 1 < q && cs[start] == 47 && cs[start + 1] == 47 {
+        let auth_end = find_code(cs, start + 2, q, 47)
+        if !authority_ok(c, start + 2, auth_end, iri) { return false }
+        path_from = auth_end
+    } else if !has_scheme {
+        // path-noscheme: no ':' in the first segment.
+        let seg_end = find_code(cs, start, q, 47)
+        if find_code(cs, start, seg_end, 58) < seg_end { return false }
+    }
+    all_pchar(cs, path_from, q, iri, "/", false)
+}
+
+priv fn authority_ok(c: Chars, from: u64, to: u64, iri: bool) -> bool {
+    let cs = c.codes
+    let at = find_code(cs, from, to, 64)
+    let host = from
+    if at < to {
+        let i = from
+        while i < at {
+            let x = cs[i]
+            if x == 37 {
+                if !pct_at(cs, i) || i + 2 >= at { return false }
+                i = i + 3
+                continue
+            }
+            if !(is_unreserved(x, iri) || is_sub_delim(x) || x == 58) { return false }
+            i = i + 1
+        }
+        host = at + 1
+    }
+    let port_from = to
+    if host < to && cs[host] == 91 {
+        let close = find_code(cs, host, to, 93)
+        if close == to { return false }
+        let inner = join_range(c, host + 1, close)
+        if !(is_ipv6(inner) || is_ipvfuture(inner)) { return false }
+        if close + 1 < to {
+            if cs[close + 1] != 58 { return false }
+            port_from = close + 2
+        }
+    } else {
+        let colon = find_code(cs, host, to, 58)
+        let i = host
+        while i < colon {
+            let x = cs[i]
+            if x == 37 {
+                if !pct_at(cs, i) || i + 2 >= colon { return false }
+                i = i + 3
+                continue
+            }
+            if !(is_unreserved(x, iri) || is_sub_delim(x)) { return false }
+            i = i + 1
+        }
+        if colon < to { port_from = colon + 1 }
+    }
+    for i in port_from..to {
+        if !is_ascii_digit(cs[i]) { return false }
+    }
+    true
+}
+
+/// RFC 3986 IPvFuture: `v1.something`.
+priv fn is_ipvfuture(v: str) -> bool {
+    if v.len() < 4 || (v.byte(0) != 118 && v.byte(0) != 86) { return false }
+    let i = 1u64
+    while i < v.len() && is_hex(v.byte(i)) { i = i + 1 }
+    if i == 1 || i >= v.len() || v.byte(i) != 46 { return false }
+    i = i + 1
+    if i == v.len() { return false }
+    while i < v.len() {
+        let b = v.byte(i).to_u32()
+        if !(is_unreserved(b, false) || is_sub_delim(b) || b == 58) { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// RFC 6570 URI Template, every level.
+priv fn is_uri_template(v: str) -> bool {
+    let c = chars_of(v)
+    let cs = c.codes
+    let n = cs.len()
+    let i = 0u64
+    while i < n {
+        let x = cs[i]
+        if x == 123 {
+            let close = loop (k: u64 = i + 1) {
+                if k == n { break n }
+                if cs[k] == 125 { break k }
+                if cs[k] == 123 { break n }
+                continue(k + 1)
+            }
+            if close == n || !expression_ok(cs, i + 1, close) { return false }
+            i = close + 1
+            continue
+        }
+        if x == 125 { return false }
+        if x == 37 {
+            if !pct_at(cs, i) { return false }
+            i = i + 3
+            continue
+        }
+        if x < 0x21 || x == 0x7F || x == 34 || x == 60 || x == 62 || x == 92 || x == 94 || x == 96 || x == 124 { return false }
+        if x >= 0x80 && !(is_ucschar(x) || is_iprivate(x)) { return false }
+        i = i + 1
+    }
+    true
+}
+
+priv fn expression_ok(cs: Vec<u32>, from: u64, to: u64) -> bool {
+    if from == to { return false }
+    let i = from
+    let op = cs[i]
+    // Level 2-4 operators; = , ! @ | are reserved for future extensions.
+    if op == 43 || op == 35 || op == 46 || op == 47 || op == 59 || op == 63 || op == 38 {
+        i = i + 1
+    } else if op == 61 || op == 44 || op == 33 || op == 64 || op == 124 {
+        return false
+    }
+    loop {
+        // varname: varchar *( ["."] varchar )
+        let start = i
+        let prev_dot = true
+        while i < to {
+            let x = cs[i]
+            if is_ascii_alpha(x) || is_ascii_digit(x) || x == 95 {
+                prev_dot = false
+                i = i + 1
+            } else if x == 37 {
+                if !(i + 2 < to && is_hex_code(cs[i + 1]) && is_hex_code(cs[i + 2])) { return false }
+                prev_dot = false
+                i = i + 3
+            } else if x == 46 {
+                if prev_dot { return false }
+                prev_dot = true
+                i = i + 1
+            } else {
+                break
+            }
+        }
+        if i == start || prev_dot { return false }
+        if i < to && cs[i] == 58 {
+            i = i + 1
+            let ds = i
+            while i < to && is_ascii_digit(cs[i]) { i = i + 1 }
+            let len = i - ds
+            if len == 0 || len > 4 || cs[ds] == 48 { return false }
+        } else if i < to && cs[i] == 42 {
+            i = i + 1
+        }
+        if i == to { break }
+        if cs[i] != 44 { return false }
+        i = i + 1
+        if i == to { return false }
+    }
+    true
+}

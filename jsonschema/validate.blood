@@ -1,0 +1,579 @@
+/// Validating instances against a compiled schema.
+namespace jsonschema
+
+/// One reason an instance is invalid.
+@derive(Eq)
+pub struct Violation {
+    /// The offending part of the instance, as a JSON Pointer (`/items/0/name`; `` for the whole).
+    pub instance: str
+    /// The keyword that refused it: its schema location (`#/properties/name/minLength`).
+    pub keyword: str
+    pub message: str
+}
+
+/// The outcome of a validation.
+pub struct Report {
+    pub valid: bool
+    /// Why not, at most `Options.max_errors` of them. Empty when valid.
+    pub errors: Vec<Violation>
+    /// More violations were found than were kept.
+    pub truncated: bool
+}
+
+/// Which parts of an instance a subschema evaluated, for `unevaluatedItems` and
+/// `unevaluatedProperties`.
+priv struct Ann {
+    props: Vec<str> = []
+    props_all: bool = false
+    items_upto: u64 = 0
+    items_all: bool = false
+    item_idx: Vec<u64> = []
+}
+
+priv fn merge_ann(mut a: Ann, b: Ann) {
+    if b.props_all { a.props_all = true }
+    for p in b.props { a.props.push(p.clone()) }
+    if b.items_upto > a.items_upto { a.items_upto = b.items_upto }
+    if b.items_all { a.items_all = true }
+    for i in b.item_idx { a.item_idx.push(i) }
+}
+
+priv struct Ctx {
+    steps: u64 = 0
+    depth: u64 = 0
+    /// Nested evaluations whose failures are not reported (inside `anyOf`, `not`, `if`, ...).
+    quiet: u64 = 0
+    /// When set, stop at the first failure; nothing is reported.
+    fast: bool = false
+    exhausted: bool = false
+    errors: Vec<Violation> = []
+    truncated: bool = false
+    /// The schema resources evaluation passed through, outermost first.
+    scope: Vec<u64> = []
+}
+
+/// Validates `instance` and explains every failure, up to `Options.max_errors`.
+pub fn Schema.validate(s: Schema, instance: std.json.Value) -> Report {
+    let ctx = Ctx {}
+    let (ok, _) = eval(s, mut ctx, s.root, instance, "")
+    Report { valid: ok, errors: if ok { [] } else { ctx.errors }, truncated: ctx.truncated }
+}
+
+/// Whether `instance` is valid. Stops at the first failure.
+pub fn Schema.is_valid(s: Schema, instance: std.json.Value) -> bool {
+    let ctx = Ctx { fast: true }
+    let (ok, _) = eval(s, mut ctx, s.root, instance, "")
+    ok
+}
+
+priv fn report(s: Schema, mut ctx: Ctx, path: str, n: Node, kw: str, msg: str) {
+    if ctx.fast || ctx.quiet > 0 { return }
+    if ctx.errors.len() >= s.options.max_errors {
+        ctx.truncated = true
+        return
+    }
+    let at = if kw.is_empty() { n.loc.clone() } else { "${n.loc}/${kw}" }
+    ctx.errors.push(Violation { instance: path.clone(), keyword: at, message: msg.clone() })
+}
+
+/// Stop evaluating the rest of a node once it failed: nobody will read the remaining errors.
+priv fn done(ctx: Ctx, ok: bool) -> bool { !ok && (ctx.fast || ctx.quiet > 0) }
+
+priv fn quiet_eval(s: Schema, mut ctx: Ctx, node: u64, inst: std.json.Value, path: str) -> (bool, Ann) {
+    ctx.quiet = ctx.quiet + 1
+    let r = eval(s, mut ctx, node, inst, path)
+    ctx.quiet = ctx.quiet - 1
+    r
+}
+
+priv fn kind_name(v: std.json.Value) -> str {
+    match v {
+        std.json.Value.Null => "null",
+        std.json.Value.Bool { .. } => "boolean",
+        std.json.Value.Number { .. } => "number",
+        std.json.Value.Str { .. } => "string",
+        std.json.Value.List { .. } => "array",
+        std.json.Value.Object { .. } => "object",
+    }
+}
+
+priv fn types_text(bits: u64) -> str {
+    let names = ["null", "boolean", "object", "array", "number", "string", "integer"]
+    let out: Vec<str> = []
+    let b = bits
+    for i in 0u64..7 {
+        if b % 2 == 1 { out.push(names[i].clone()) }
+        b = b / 2
+    }
+    std.text.join(out, " or ")
+}
+
+priv fn type_matches(bits: u64, v: std.json.Value) -> bool {
+    match v {
+        std.json.Value.Null => bits % 2 == 1,
+        std.json.Value.Bool { .. } => (bits / 2) % 2 == 1,
+        std.json.Value.Object { .. } => (bits / 4) % 2 == 1,
+        std.json.Value.List { .. } => (bits / 8) % 2 == 1,
+        std.json.Value.Str { .. } => (bits / 32) % 2 == 1,
+        std.json.Value.Number { value } => {
+            if (bits / 16) % 2 == 1 { return true }
+            if (bits / 64) % 2 == 0 { return false }
+            let n = try Num.parse(value.text)
+            match n { .Ok(x) => x.is_integer(), .Err(_) => false }
+        }
+    }
+}
+
+priv fn eval(s: Schema, mut ctx: Ctx, id: u64, inst: std.json.Value, path: str) -> (bool, Ann) {
+    let n = s.nodes[id]
+    if n.always is .Some(b) {
+        if !b { report(s, mut ctx, path, n, "", "no value is allowed here") }
+        return (b, Ann {})
+    }
+    ctx.steps = ctx.steps + 1
+    if ctx.exhausted || ctx.steps > s.options.max_steps || ctx.depth >= s.options.max_depth {
+        if !ctx.exhausted {
+            ctx.exhausted = true
+            let why = if ctx.depth >= s.options.max_depth { "schema nesting deeper than max_depth" } else { "evaluation took more than max_steps" }
+            let q = ctx.quiet
+            ctx.quiet = 0
+            report(s, mut ctx, path, n, "", why)
+            ctx.quiet = q
+        }
+        return (false, Ann {})
+    }
+    ctx.depth = ctx.depth + 1
+    let entered = ctx.scope.len() == 0 || ctx.scope[ctx.scope.len() - 1] != n.resource
+    if entered { ctx.scope.push(n.resource) }
+    let (ok, ann) = eval_keywords(s, mut ctx, n, inst, path)
+    if entered { let _ = ctx.scope.pop() ?? 0 }
+    ctx.depth = ctx.depth - 1
+    if ok { (true, ann) } else { (false, Ann {}) }
+}
+
+priv fn eval_keywords(s: Schema, mut ctx: Ctx, n: Node, inst: std.json.Value, path: str) -> (bool, Ann) {
+    let ok = true
+    let ann = Ann {}
+    if n.broken_ref {
+        report(s, mut ctx, path, n, "$$ref", "reference does not resolve")
+        return (false, ann)
+    }
+    if n.types != 0 && !type_matches(n.types, inst) {
+        report(s, mut ctx, path, n, "type", "expected ${types_text(n.types)}, found ${kind_name(inst)}")
+        ok = false
+        if done(ctx, ok) { return (false, ann) }
+    }
+    if n.const_key.is_some() || n.enum_keys.len() > 0 {
+        let key = ""
+        let comparable = canon(inst, mut key, 0)
+        if n.const_key is .Some(c) {
+            if !comparable || key != c {
+                let shown = n.const_value ?? std.json.Value.Null
+                report(s, mut ctx, path, n, "const", "must equal ${shown}")
+                ok = false
+                if done(ctx, ok) { return (false, ann) }
+            }
+        }
+        if n.enum_keys.len() > 0 {
+            if !comparable || !n.enum_keys.contains(key) {
+                report(s, mut ctx, path, n, "enum", "must be one of the listed values")
+                ok = false
+                if done(ctx, ok) { return (false, ann) }
+            }
+        }
+    }
+    // References and in-place applicators.
+    if n.ref_ is .Some(t) {
+        let (r, a) = eval(s, mut ctx, t, inst, path)
+        if r { merge_ann(mut ann, a) } else { ok = false }
+        if done(ctx, ok) { return (false, ann) }
+    }
+    if n.dynamic_ref is .Some(d) {
+        let target = if d.dynamic { dynamic_target(s, ctx, d.name, d.target) } else { d.target }
+        let (r, a) = eval(s, mut ctx, target, inst, path)
+        if r { merge_ann(mut ann, a) } else { ok = false }
+        if done(ctx, ok) { return (false, ann) }
+    }
+    for c in n.all_of {
+        let (r, a) = eval(s, mut ctx, c, inst, path)
+        if r { merge_ann(mut ann, a) } else { ok = false }
+        if done(ctx, ok) { return (false, ann) }
+    }
+    if n.any_of.len() > 0 {
+        let any = false
+        for c in n.any_of {
+            let (r, a) = quiet_eval(s, mut ctx, c, inst, path)
+            if r {
+                any = true
+                merge_ann(mut ann, a)
+                // Without unevaluated* anywhere the other branches would add nothing.
+                if ctx.fast && !s.needs_ann { break }
+            }
+        }
+        if !any {
+            report(s, mut ctx, path, n, "anyOf", "matches none of the anyOf schemas")
+            ok = false
+            if done(ctx, ok) { return (false, ann) }
+        }
+    }
+    if n.one_of.len() > 0 {
+        let matched: Vec<u64> = []
+        let one = Ann {}
+        for k in 0u64..n.one_of.len() {
+            let (r, a) = quiet_eval(s, mut ctx, n.one_of[k], inst, path)
+            if r {
+                matched.push(k)
+                one = a
+                if matched.len() > 1 { break }
+            }
+        }
+        if matched.len() == 1 {
+            merge_ann(mut ann, one)
+        } else {
+            let msg = if matched.len() == 0 { "matches none of the oneOf schemas" } else { "matches oneOf schemas ${matched[0]} and ${matched[1]}; exactly one is allowed" }
+            report(s, mut ctx, path, n, "oneOf", msg)
+            ok = false
+            if done(ctx, ok) { return (false, ann) }
+        }
+    }
+    if n.not is .Some(c) {
+        let (r, _) = quiet_eval(s, mut ctx, c, inst, path)
+        if r {
+            report(s, mut ctx, path, n, "not", "must not match the `not` schema")
+            ok = false
+            if done(ctx, ok) { return (false, ann) }
+        }
+    }
+    if n.if_ is .Some(c) {
+        let (r, a) = quiet_eval(s, mut ctx, c, inst, path)
+        if r {
+            merge_ann(mut ann, a)
+            if n.then_ is .Some(t) {
+                let (r2, a2) = eval(s, mut ctx, t, inst, path)
+                if r2 { merge_ann(mut ann, a2) } else { ok = false }
+            }
+        } else if n.else_ is .Some(e) {
+            let (r2, a2) = eval(s, mut ctx, e, inst, path)
+            if r2 { merge_ann(mut ann, a2) } else { ok = false }
+        }
+        if done(ctx, ok) { return (false, ann) }
+    }
+    match inst {
+        std.json.Value.Number { value } => {
+            ok = eval_number(s, mut ctx, n, value.text, path) && ok
+        }
+        std.json.Value.Str { value } => {
+            ok = eval_string(s, mut ctx, n, value, path) && ok
+        }
+        std.json.Value.List { items } => {
+            ok = eval_array(s, mut ctx, n, items, path, mut ann) && ok
+        }
+        std.json.Value.Object { keys, values } => {
+            ok = eval_object(s, mut ctx, n, keys, values, path, mut ann) && ok
+        }
+        _ => {}
+    }
+    (ok, ann)
+}
+
+/// The outermost resource in the dynamic scope that declares `$dynamicAnchor: name`.
+priv fn dynamic_target(s: Schema, ctx: Ctx, name: str, initial: u64) -> u64 {
+    for r in ctx.scope {
+        for da in s.resources[r].dynamic_anchors {
+            let (an, node) = da
+            if an == name { return node }
+        }
+    }
+    initial
+}
+
+priv fn eval_number(s: Schema, mut ctx: Ctx, n: Node, text: str, path: str) -> bool {
+    if n.multiple_of.is_none() && n.maximum.is_none() && n.minimum.is_none() && n.exclusive_maximum.is_none() && n.exclusive_minimum.is_none() {
+        return true
+    }
+    let parsed = try Num.parse(text)
+    let x = match move parsed {
+        .Ok(v) => v,
+        .Err(_) => {
+            report(s, mut ctx, path, n, "", "number ${text} is too large to compare")
+            return false
+        }
+    }
+    let ok = true
+    if n.maximum is .Some(m) {
+        if x.cmp(m) > 0 { report(s, mut ctx, path, n, "maximum", "${text} is greater than the maximum"); ok = false }
+    }
+    if n.exclusive_maximum is .Some(m) {
+        if x.cmp(m) >= 0 { report(s, mut ctx, path, n, "exclusiveMaximum", "${text} is not less than the exclusive maximum"); ok = false }
+    }
+    if n.minimum is .Some(m) {
+        if x.cmp(m) < 0 { report(s, mut ctx, path, n, "minimum", "${text} is less than the minimum"); ok = false }
+    }
+    if n.exclusive_minimum is .Some(m) {
+        if x.cmp(m) <= 0 { report(s, mut ctx, path, n, "exclusiveMinimum", "${text} is not greater than the exclusive minimum"); ok = false }
+    }
+    if n.multiple_of is .Some(m) {
+        let r = try x.is_multiple_of(m)
+        match r {
+            .Ok(yes) => {
+                if !yes { report(s, mut ctx, path, n, "multipleOf", "${text} is not a multiple"); ok = false }
+            }
+            .Err(_) => {
+                report(s, mut ctx, path, n, "multipleOf", "${text} is too far in scale to check exactly")
+                ok = false
+            }
+        }
+    }
+    ok
+}
+
+priv fn eval_string(s: Schema, mut ctx: Ctx, n: Node, v: str, path: str) -> bool {
+    let ok = true
+    if n.max_length.is_some() || n.min_length.is_some() {
+        let len = std.text.char_count(v)
+        if n.max_length is .Some(m) {
+            if len > m { report(s, mut ctx, path, n, "maxLength", "longer than ${m} characters"); ok = false }
+        }
+        if n.min_length is .Some(m) {
+            if len < m { report(s, mut ctx, path, n, "minLength", "shorter than ${m} characters"); ok = false }
+        }
+    }
+    if n.pattern is .Some(p) {
+        if !regex.is_match(s.matchers[p], v) {
+            report(s, mut ctx, path, n, "pattern", "does not match ${n.pattern_text}")
+            ok = false
+        }
+    }
+    if (s.options.assert_formats || n.assert_format) && !n.format.is_empty() {
+        if !check_format(s.kit, n.format, v) {
+            report(s, mut ctx, path, n, "format", "not a valid ${n.format}")
+            ok = false
+        }
+    }
+    ok
+}
+
+priv fn eval_array(s: Schema, mut ctx: Ctx, n: Node, items: buf<std.json.Value>, path: str, mut ann: Ann) -> bool {
+    let ok = true
+    let len = items.len()
+    if n.max_items is .Some(m) {
+        if len > m { report(s, mut ctx, path, n, "maxItems", "more than ${m} items"); ok = false }
+    }
+    if n.min_items is .Some(m) {
+        if len < m { report(s, mut ctx, path, n, "minItems", "fewer than ${m} items"); ok = false }
+    }
+    if done(ctx, ok) { return false }
+    if n.unique_items && len > 1 {
+        let seen: std.Map<str, u64> = std.Map.new()
+        for i in 0u64..len {
+            let key = ""
+            if !canon(items[i], mut key, 0) {
+                report(s, mut ctx, path, n, "uniqueItems", "item ${i} is nested too deeply to compare")
+                ok = false
+                break
+            }
+            let prior = try seen.get(key)
+            if prior is .Ok(first) {
+                report(s, mut ctx, path, n, "uniqueItems", "items ${first} and ${i} are equal")
+                ok = false
+                break
+            }
+            seen.insert(key, i)
+        }
+        if done(ctx, ok) { return false }
+    }
+    let prefix = n.prefix_items.len()
+    for i in 0u64..std.num.min(prefix, len) {
+        let (r, _) = eval(s, mut ctx, n.prefix_items[i], items[i], "${path}/${i}")
+        if !r {
+            ok = false
+            if done(ctx, ok) { return false }
+        }
+    }
+    if prefix > 0 { ann.items_upto = std.num.max(ann.items_upto, std.num.min(prefix, len)) }
+    if n.items is .Some(c) {
+        for i in prefix..std.num.max(prefix, len) {
+            let (r, _) = eval(s, mut ctx, c, items[i], "${path}/${i}")
+            if !r {
+                ok = false
+                if done(ctx, ok) { return false }
+            }
+        }
+        ann.items_all = true
+    }
+    if n.contains is .Some(c) {
+        let hits = 0u64
+        for i in 0u64..len {
+            let (r, _) = quiet_eval(s, mut ctx, c, items[i], "${path}/${i}")
+            if r {
+                hits = hits + 1
+                if s.needs_ann { ann.item_idx.push(i) }
+            }
+        }
+        let min = n.min_contains ?? 1
+        if hits < min {
+            let msg = if min == 1 { "no item matches `contains`" } else { "${hits} items match `contains`, fewer than ${min}" }
+            report(s, mut ctx, path, n, if n.min_contains.is_some() { "minContains" } else { "contains" }, msg)
+            ok = false
+        }
+        if n.max_contains is .Some(m) {
+            if hits > m { report(s, mut ctx, path, n, "maxContains", "${hits} items match `contains`, more than ${m}"); ok = false }
+        }
+        if done(ctx, ok) { return false }
+    }
+    if n.unevaluated_items is .Some(c) {
+        if !ann.items_all {
+            let hit: Vec<bool> = []
+            for _ in 0u64..len { hit.push(false) }
+            for i in ann.item_idx {
+                if i < len { hit[i] = true }
+            }
+            for i in ann.items_upto..std.num.max(ann.items_upto, len) {
+                if hit[i] { continue }
+                let (r, _) = eval(s, mut ctx, c, items[i], "${path}/${i}")
+                if !r {
+                    ok = false
+                    if done(ctx, ok) { return false }
+                }
+            }
+            ann.items_all = true
+        }
+    }
+    ok
+}
+
+priv fn eval_object(s: Schema, mut ctx: Ctx, n: Node, keys: buf<str>, values: buf<std.json.Value>, path: str, mut ann: Ann) -> bool {
+    let ok = true
+    let len = keys.len()
+    if len > 1 {
+        // A parser that keeps one of two equal keys and an app that reads the other would see
+        // different objects: refuse them.
+        let seen: std.Map<str, bool> = std.Map.new()
+        for i in 0u64..len {
+            if seen.contains(keys[i]) {
+                report(s, mut ctx, path, n, "", "duplicate key `${keys[i]}`")
+                ok = false
+                break
+            }
+            seen.insert(keys[i].clone(), true)
+        }
+        if done(ctx, ok) { return false }
+    }
+    if n.max_properties is .Some(m) {
+        if len > m { report(s, mut ctx, path, n, "maxProperties", "more than ${m} properties"); ok = false }
+    }
+    if n.min_properties is .Some(m) {
+        if len < m { report(s, mut ctx, path, n, "minProperties", "fewer than ${m} properties"); ok = false }
+    }
+    for r in n.required {
+        if !has_key(keys, r) { report(s, mut ctx, path, n, "required", "missing property `${r}`"); ok = false }
+    }
+    for dr in n.dependent_required {
+        let (name, needs) = dr
+        if has_key(keys, name) {
+            for r in needs {
+                if !has_key(keys, r) { report(s, mut ctx, path, n, "dependentRequired", "`${name}` requires `${r}`"); ok = false }
+            }
+        }
+    }
+    if done(ctx, ok) { return false }
+    for ds in n.dependent_schemas {
+        let (name, c) = ds
+        if has_key(keys, name) {
+            let (r, a) = eval(s, mut ctx, c, std.json.Value.Object { keys: keys.clone(), values: values.clone() }, path)
+            if r { merge_ann(mut ann, a) } else { ok = false }
+            if done(ctx, ok) { return false }
+        }
+    }
+    if n.property_names is .Some(c) {
+        for i in 0u64..len {
+            let (r, _) = eval(s, mut ctx, c, std.json.Value.Str { value: keys[i].clone() }, "${path}/${escape_token(keys[i])}")
+            if !r {
+                ok = false
+                if done(ctx, ok) { return false }
+            }
+        }
+    }
+    let covered: Vec<bool> = []
+    for _ in 0u64..len { covered.push(false) }
+    for pp in n.properties {
+        let (name, c) = pp
+        for i in 0u64..len {
+            if keys[i] == name {
+                covered[i] = true
+                if s.needs_ann { ann.props.push(name.clone()) }
+                let (r, _) = eval(s, mut ctx, c, values[i], "${path}/${escape_token(name)}")
+                if !r {
+                    ok = false
+                    if done(ctx, ok) { return false }
+                }
+            }
+        }
+    }
+    for pp in n.pattern_properties {
+        for i in 0u64..len {
+            if regex.is_match(s.matchers[pp.matcher], keys[i]) {
+                covered[i] = true
+                if s.needs_ann { ann.props.push(keys[i].clone()) }
+                let (r, _) = eval(s, mut ctx, pp.node, values[i], "${path}/${escape_token(keys[i])}")
+                if !r {
+                    ok = false
+                    if done(ctx, ok) { return false }
+                }
+            }
+        }
+    }
+    if n.additional_properties is .Some(c) {
+        for i in 0u64..len {
+            if covered[i] { continue }
+            let (r, _) = eval(s, mut ctx, c, values[i], "${path}/${escape_token(keys[i])}")
+            if !r {
+                ok = false
+                if done(ctx, ok) { return false }
+            }
+        }
+        ann.props_all = true
+    }
+    if n.unevaluated_properties is .Some(c) {
+        if !ann.props_all {
+            let evaluated: std.Map<str, bool> = std.Map.new()
+            for p in ann.props {
+                if !evaluated.contains(p) { evaluated.insert(p.clone(), true) }
+            }
+            for i in 0u64..len {
+                if evaluated.contains(keys[i]) { continue }
+                let (r, _) = eval(s, mut ctx, c, values[i], "${path}/${escape_token(keys[i])}")
+                if !r {
+                    ok = false
+                    if done(ctx, ok) { return false }
+                }
+            }
+            ann.props_all = true
+        }
+    }
+    ok
+}
+
+priv fn has_key(keys: buf<str>, name: str) -> bool {
+    for i in 0u64..keys.len() {
+        if keys[i] == name { return true }
+    }
+    false
+}
+
+/// Validates an instance written as JSON text. Fails `InvalidJson` when it is not JSON.
+pub fn Schema.validate_text(s: Schema, instance: str) -> Report fails { jsonschema.Error } {
+    let v = parse_json(instance)?
+    s.validate(v)
+}
+
+impl std.Show for Violation {
+    fn show(v: Self, mut out: str) {
+        out.push(if v.instance.is_empty() { "(root)" } else { v.instance })
+        out.push(": ")
+        out.push(v.message)
+        out.push(" [")
+        out.push(v.keyword)
+        out.push("]")
+    }
+}

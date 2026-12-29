@@ -1,0 +1,185 @@
+/// Exact decimal numbers read from JSON text, for `minimum`, `multipleOf` and equality. No
+/// floating point: `0.0075` is a multiple of `0.0001`, and `1.0` equals `1`.
+namespace jsonschema
+
+/// `(-1)^neg × digits × 10^exp`. Canonical: no leading or trailing zeros in `digits` (values
+/// 0–9); zero has no digits, `neg` false and `exp` 0.
+@derive(Eq)
+pub struct Num {
+    pub neg: bool
+    pub digits: Vec<u8>
+    pub exp: i64
+}
+
+/// Exponents beyond this are refused rather than expanded.
+priv const MAX_EXP: i64 = 1000000000
+
+/// Most digits `multipleOf` will expand one number to.
+priv const MAX_SPAN: u64 = 20000
+
+/// Reads RFC 8259 number text such as `-12.50e3`.
+pub fn Num.parse(text: str) -> Num fails { jsonschema.Error } {
+    let n = text.len()
+    let i = 0u64
+    let neg = false
+    if i < n && text.byte(i) == 45 {
+        neg = true
+        i = i + 1
+    }
+    let digits: Vec<u8> = []
+    let int_start = i
+    while i < n && is_digit(text.byte(i)) {
+        digits.push(text.byte(i) - 48)
+        i = i + 1
+    }
+    if i == int_start { fail bad_number(text) }
+    let exp = 0i64
+    if i < n && text.byte(i) == 46 {
+        i = i + 1
+        let frac_start = i
+        while i < n && is_digit(text.byte(i)) {
+            digits.push(text.byte(i) - 48)
+            exp = exp - 1
+            i = i + 1
+        }
+        if i == frac_start { fail bad_number(text) }
+    }
+    if i < n && (text.byte(i) == 101 || text.byte(i) == 69) {
+        i = i + 1
+        let eneg = false
+        if i < n && (text.byte(i) == 43 || text.byte(i) == 45) {
+            eneg = text.byte(i) == 45
+            i = i + 1
+        }
+        let e_start = i
+        let e = 0i64
+        while i < n && is_digit(text.byte(i)) {
+            if e < MAX_EXP { e = e * 10 + (text.byte(i) - 48).to_i64() }
+            i = i + 1
+        }
+        if i == e_start { fail bad_number(text) }
+        if e >= MAX_EXP { fail jsonschema.Error.new(.TooLarge, "exponent too large: ${text}") }
+        exp = if eneg { exp - e } else { exp + e }
+    }
+    if i != n { fail bad_number(text) }
+    canonical(neg, move digits, exp)
+}
+
+priv fn bad_number(text: str) -> jsonschema.Error {
+    jsonschema.Error.new(.InvalidSchema, "not a JSON number: ${text}")
+}
+
+priv fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+priv fn canonical(neg: bool, move digits: Vec<u8>, exp: i64) -> Num {
+    let start = 0u64
+    while start < digits.len() && digits[start] == 0 { start = start + 1 }
+    let end = digits.len()
+    let e = exp
+    while end > start && digits[end - 1] == 0 {
+        end = end - 1
+        e = e + 1
+    }
+    if start == end { return Num { neg: false, digits: [], exp: 0 } }
+    let kept: Vec<u8> = digits[start..end].to_vec()
+    Num { neg, digits: kept, exp: e }
+}
+
+pub fn Num.is_zero(n: Num) -> bool { n.digits.len() == 0 }
+
+/// Has no fractional part (`1.0`, `1e2`), as JSON Schema's `integer` means.
+pub fn Num.is_integer(n: Num) -> bool { n.digits.len() == 0 || n.exp >= 0 }
+
+/// -1, 0 or 1 as `a` is less than, equal to or greater than `b`.
+pub fn Num.cmp(a: Num, b: Num) -> i64 {
+    if a.is_zero() && b.is_zero() { return 0 }
+    if a.is_zero() { return if b.neg { 1 } else { -1 } }
+    if b.is_zero() { return if a.neg { -1 } else { 1 } }
+    if a.neg != b.neg { return if a.neg { -1 } else { 1 } }
+    let m = cmp_magnitude(a, b)
+    if a.neg { 0 - m } else { m }
+}
+
+priv fn cmp_magnitude(a: Num, b: Num) -> i64 {
+    // Position of the most significant digit decides first.
+    let ta = a.digits.len().to_i64() + a.exp
+    let tb = b.digits.len().to_i64() + b.exp
+    if ta != tb { return if ta < tb { -1 } else { 1 } }
+    let n = std.num.max(a.digits.len(), b.digits.len())
+    for i in 0u64..n {
+        let da = if i < a.digits.len() { a.digits[i] } else { 0u8 }
+        let db = if i < b.digits.len() { b.digits[i] } else { 0u8 }
+        if da != db { return if da < db { -1 } else { 1 } }
+    }
+    0
+}
+
+/// Is `a` an integer multiple of `b` (b > 0)? Exact. Fails when the numbers lie so far apart in
+/// scale that the check would need more than 20,000 digits.
+pub fn Num.is_multiple_of(a: Num, b: Num) -> bool fails { jsonschema.Error } {
+    if a.is_zero() { return true }
+    if b.is_zero() { return false }
+    let e = std.num.min(a.exp, b.exp)
+    let pad_a = (a.exp - e).to_u64()
+    let pad_b = (b.exp - e).to_u64()
+    if a.digits.len() + pad_a > MAX_SPAN || b.digits.len() + pad_b > MAX_SPAN {
+        fail jsonschema.Error.new(.TooLarge, "numbers too far apart for an exact multipleOf")
+    }
+    let divisor = b.digits.clone()
+    for _ in 0u64..pad_b { divisor.push(0u8) }
+    let rem: Vec<u8> = []
+    let total = a.digits.len() + pad_a
+    for i in 0u64..total {
+        let d = if i < a.digits.len() { a.digits[i] } else { 0u8 }
+        if rem.len() > 0 || d != 0 { rem.push(d) }
+        while cmp_digits(rem, divisor) >= 0 { sub_digits(mut rem, divisor) }
+    }
+    rem.len() == 0
+}
+
+/// Compares two digit strings without leading zeros.
+priv fn cmp_digits(a: Vec<u8>, b: Vec<u8>) -> i64 {
+    if a.len() != b.len() { return if a.len() < b.len() { -1 } else { 1 } }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 } }
+    }
+    0
+}
+
+/// a -= b, for a >= b; keeps `a` free of leading zeros.
+priv fn sub_digits(mut a: Vec<u8>, b: Vec<u8>) {
+    let borrow = 0u8
+    let i = a.len()
+    let j = b.len()
+    while i > 0 {
+        i = i - 1
+        let sub = borrow + (if j > 0 { b[j - 1] } else { 0u8 })
+        if j > 0 { j = j - 1 }
+        if a[i] >= sub {
+            a[i] = a[i] - sub
+            borrow = 0
+        } else {
+            a[i] = a[i] + 10 - sub
+            borrow = 1
+        }
+    }
+    let start = 0u64
+    while start < a.len() && a[start] == 0 { start = start + 1 }
+    if start > 0 {
+        let kept: Vec<u8> = a[start..a.len()].to_vec()
+        a = kept
+    }
+}
+
+/// The number as a u64 when it is a non-negative integer that fits; for `maxLength` and the like.
+pub fn Num.to_u64(n: Num) -> Option<u64> {
+    if n.neg || !n.is_integer() { return Option<u64>.None }
+    if n.digits.len().to_i64() + n.exp > 19 { return Option<u64>.None }
+    let v = 0u64
+    for d in n.digits { v = v * 10 + d.to_u64() }
+    for _ in 0i64..n.exp {
+        if v > std.u64.MAX / 10 { return Option<u64>.None }
+        v = v * 10
+    }
+    .Some(v)
+}

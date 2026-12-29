@@ -1,0 +1,11 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+
+# The upstream test-suite checkout; the cases used are copied into jsonschema/testdata.
+vendor/

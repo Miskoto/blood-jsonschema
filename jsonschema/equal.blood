@@ -1,0 +1,63 @@
+/// JSON equality as JSON Schema defines it (`enum`, `const`, `uniqueItems`): numbers by value,
+/// objects by members regardless of order.
+namespace jsonschema
+
+/// Deepest nesting compared; values nested deeper compare unequal, so `enum` and `const` fail
+/// closed instead of recursing without bound.
+pub const MAX_COMPARE_DEPTH: u64 = 256
+
+/// Equal as JSON Schema means it: `1` equals `1.0`, `{"a":1,"b":2}` equals `{"b":2,"a":1}`.
+/// Values nested deeper than `MAX_COMPARE_DEPTH` are equal to nothing.
+pub fn json_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    let ka = ""
+    let kb = ""
+    canon(a, mut ka, 0) && canon(b, mut kb, 0) && ka == kb
+}
+
+/// A text that two values share exactly when they are equal as JSON Schema means it. False when
+/// `v` nests deeper than `MAX_COMPARE_DEPTH`.
+pub fn canon(v: std.json.Value, mut out: str, depth: u64) -> bool {
+    if depth > MAX_COMPARE_DEPTH { return false }
+    match v {
+        std.json.Value.Null => out.push("n"),
+        std.json.Value.Bool { value } => out.push(if value { "t" } else { "f" }),
+        std.json.Value.Number { value } => {
+            let p = try Num.parse(value.text)
+            match p {
+                .Ok(x) => {
+                    out.push(if x.neg { "-" } else { "+" })
+                    for d in x.digits { out.push("${d}") }
+                    out.push("e${x.exp};")
+                }
+                .Err(_) => out.push("?${value.text};"),
+            }
+        }
+        std.json.Value.Str { value } => {
+            out.push("s${value.len()}:")
+            out.push(value)
+        }
+        std.json.Value.List { items } => {
+            out.push("[")
+            for i in 0u64..items.len() {
+                if !canon(items[i], mut out, depth + 1) { return false }
+                out.push(",")
+            }
+            out.push("]")
+        }
+        std.json.Value.Object { keys, values } => {
+            let order: Vec<u64> = []
+            for i in 0u64..keys.len() { order.push(i) }
+            order.sort_by(|a: u64, b: u64| -> std.Ordering { std.Ord.cmp(keys[a], keys[b]) })
+            out.push("{")
+            for i in order {
+                out.push("${keys[i].len()}:")
+                out.push(keys[i])
+                if !canon(values[i], mut out, depth + 1) { return false }
+                out.push(",")
+            }
+            out.push("}")
+        }
+    }
+    true
+}
+

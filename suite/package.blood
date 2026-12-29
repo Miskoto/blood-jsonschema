@@ -1,0 +1,8 @@
+/// Runs the official JSON-Schema-Test-Suite (draft 2020-12 cases) against `jsonschema`.
+Package {
+    name: "jsonschema.suite"
+    version: "0.1.0"
+    caps: [.Fs, .Env, .Stdio]
+    entry: "jsonschema.suite.main"
+    deps: [Dep { name: "jsonschema" }]
+}

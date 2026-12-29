@@ -1,0 +1,9 @@
+# Suite tests this library is known not to pass, one "file :: case :: test" per line, with why.
+# The runner reports them as known gaps instead of failures; a known gap that starts passing
+# is reported too, so this list cannot go stale silently.
+
+# Only draft 2020-12 is implemented; a $schema of an older draft is refused at compile time.
+optional/cross-draft.json :: refs to historic drafts are processed as historic drafts (7) :: *
+optional/cross-draft.json :: refs to historic drafts are processed as historic drafts (2019) :: *
+# format "regex" checks syntax with the backtracking parser, which has no variable-width lookbehind.
+optional/format-regex.json :: ECMA 262 lookbehind is valid, including variable width :: a variable-width lookbehind (ES2018)

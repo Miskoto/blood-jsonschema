@@ -1,0 +1,756 @@
+/// Compiling a schema: every subschema becomes a node, `$id`s and anchors are registered, and
+/// every `$ref` is resolved before validation starts. Nothing is fetched.
+namespace jsonschema
+
+/// The only dialect this library speaks.
+pub const DIALECT: str = "https://json-schema.org/draft/2020-12/schema"
+
+/// The base URI of a schema without `$id`. Relative references resolve against it.
+pub const DEFAULT_BASE: str = "urn:blood-jsonschema:root"
+
+/// How a compiled schema validates.
+@derive(Copy)
+pub struct Options {
+    /// Deepest nesting of subschemas evaluated at once. Deeper fails closed: invalid.
+    pub max_depth: u64 = 128
+    /// Most subschema evaluations for one instance, so a schema that branches on itself cannot
+    /// run for ever. More fails closed: invalid.
+    pub max_steps: u64 = 1000000
+    /// Most violations kept in a `Report`.
+    pub max_errors: u64 = 32
+    /// Check `format` (`date`, `date-time`, `time`, `email`, `uuid`, `ipv4`, `ipv6`, `hostname`).
+    /// Off by default, as draft 2020-12 says.
+    pub assert_formats: bool = false
+}
+
+priv struct DynRef {
+    target: u64
+    /// Resolve again through the dynamic scope: the initial target has a matching
+    /// `$dynamicAnchor`.
+    dynamic: bool
+    /// The anchor's name, when `dynamic`.
+    name: str
+}
+
+/// Which keyword groups the dialect turns on (its metaschema's `$vocabulary`).
+@derive(Copy)
+priv struct Vocab {
+    validation: bool = true
+    applicator: bool = true
+    unevaluated: bool = true
+    /// The format-assertion vocabulary is listed: `format` asserts.
+    format_assert: bool = false
+}
+
+@derive(Copy)
+priv struct PatternProp {
+    matcher: u64
+    node: u64
+}
+
+/// One compiled subschema. `always` is set for `true`/`false` schemas.
+priv struct Node {
+    always: Option<bool> = Option<bool>.None
+    /// Where it is, for error messages: `#/properties/a`.
+    loc: str = ""
+    resource: u64 = 0
+    types: u64 = 0
+    /// `enum` and `const` as canonical texts (see `canon`), compared with the instance's.
+    enum_keys: Vec<str> = []
+    const_key: Option<str> = Option<str>.None
+    const_value: Option<std.json.Value> = Option<std.json.Value>.None
+    multiple_of: Option<Num> = Option<Num>.None
+    maximum: Option<Num> = Option<Num>.None
+    exclusive_maximum: Option<Num> = Option<Num>.None
+    minimum: Option<Num> = Option<Num>.None
+    exclusive_minimum: Option<Num> = Option<Num>.None
+    max_length: Option<u64> = Option<u64>.None
+    min_length: Option<u64> = Option<u64>.None
+    pattern: Option<u64> = Option<u64>.None
+    pattern_text: str = ""
+    max_items: Option<u64> = Option<u64>.None
+    min_items: Option<u64> = Option<u64>.None
+    unique_items: bool = false
+    max_contains: Option<u64> = Option<u64>.None
+    min_contains: Option<u64> = Option<u64>.None
+    max_properties: Option<u64> = Option<u64>.None
+    min_properties: Option<u64> = Option<u64>.None
+    required: Vec<str> = []
+    dependent_required: Vec<(str, Vec<str>)> = []
+    format: str = ""
+    /// `format` asserts here, by the dialect, whatever `Options.assert_formats` says.
+    assert_format: bool = false
+    all_of: Vec<u64> = []
+    any_of: Vec<u64> = []
+    one_of: Vec<u64> = []
+    not: Option<u64> = Option<u64>.None
+    if_: Option<u64> = Option<u64>.None
+    then_: Option<u64> = Option<u64>.None
+    else_: Option<u64> = Option<u64>.None
+    dependent_schemas: Vec<(str, u64)> = []
+    prefix_items: Vec<u64> = []
+    items: Option<u64> = Option<u64>.None
+    contains: Option<u64> = Option<u64>.None
+    properties: Vec<(str, u64)> = []
+    pattern_properties: Vec<PatternProp> = []
+    additional_properties: Option<u64> = Option<u64>.None
+    property_names: Option<u64> = Option<u64>.None
+    unevaluated_items: Option<u64> = Option<u64>.None
+    unevaluated_properties: Option<u64> = Option<u64>.None
+    ref_: Option<u64> = Option<u64>.None
+    dynamic_ref: Option<DynRef> = Option<DynRef>.None
+    /// A reference inside an unknown keyword that resolves to nothing: harmless unless used.
+    broken_ref: bool = false
+}
+
+/// A schema resource: the root of a document or of a subschema with `$id`.
+priv struct Resource {
+    uri: str
+    root: u64
+    dynamic_anchors: Vec<(str, u64)>
+    /// Which document it is in, and where: a `$ref` by JSON Pointer may land anywhere inside.
+    doc: u64 = 0
+    prefix: str = ""
+}
+
+priv struct Pending {
+    node: u64
+    uri: str
+    dynamic: bool
+    in_unknown: bool
+    at: str
+}
+
+priv struct Frame {
+    uri: str
+    prefix: str
+    resource: u64
+}
+
+priv struct Builder {
+    nodes: Vec<Node>
+    resources: Vec<Resource>
+    matchers: Vec<regex.Matcher>
+    /// "uri#/pointer" and "uri#anchor" → node.
+    targets: std.Map<str, u64>
+    pending: Vec<Pending>
+    stack: Vec<Frame>
+    /// The document label for error locations: "" for the main schema, its URI for others.
+    label: str
+    /// Every document as given, with its label.
+    docs: Vec<(str, std.json.Value)> = []
+    /// Documents registered by the caller, compiled only when something refers to them.
+    external: Vec<(str, std.json.Value)> = []
+    loaded: Vec<bool> = []
+    vocab: Vocab = Vocab {}
+}
+
+/// A compiled schema, ready to validate any number of instances. Immutable.
+pub struct Schema {
+    priv nodes: Vec<Node>
+    priv resources: Vec<Resource>
+    priv matchers: Vec<regex.Matcher>
+    priv root: u64
+    priv options: Options
+    /// Some subschema has `unevaluatedItems` or `unevaluatedProperties`, so every branch of an
+    /// `anyOf` must be evaluated for its annotations.
+    priv needs_ann: bool
+    /// Unicode classes for asserted host-name and e-mail formats; empty when none asserts.
+    priv kit: Vec<regex.Matcher>
+}
+
+/// Most nodes one compile may create.
+priv const MAX_NODES: u64 = 1000000
+
+/// Compiles `schema` with default options and no other documents.
+pub fn compile(schema: std.json.Value) -> Schema fails { jsonschema.Error } {
+    compile_with(schema, [], Options {})?
+}
+
+/// Compiles `schema`. `documents` are other schemas its `$ref`s may point to, each under the URI
+/// it is known by (as if fetched from there); nothing is ever fetched. Fails on an invalid
+/// schema, an unresolved reference, an unsupported `$schema` or `pattern`.
+pub fn compile_with(schema: std.json.Value, documents: Vec<(str, std.json.Value)>, options: Options) -> Schema fails { jsonschema.Error } {
+    let b = Builder { nodes: [], resources: [], matchers: [], targets: std.Map.new(), pending: [], stack: [], label: "" }
+    for d in documents {
+        let (uri, doc) = d
+        let (bare, frag) = split_fragment(uri)
+        if !frag.is_empty() || !has_scheme(bare) { fail jsonschema.Error.new(.InvalidSchema, "document URI must be absolute without a fragment: ${uri}") }
+        b.external.push((bare, doc.clone()))
+        b.loaded.push(false)
+    }
+    let root = add_document(mut b, schema, DEFAULT_BASE, "")?
+    link(mut b)?
+    let needs_ann = false
+    for n in b.nodes {
+        if n.unevaluated_items.is_some() || n.unevaluated_properties.is_some() { needs_ann = true }
+    }
+    let need_kit = false
+    for n in b.nodes {
+        if (options.assert_formats || n.assert_format) && needs_kit(n.format) { need_kit = true }
+    }
+    let kit: Vec<regex.Matcher> = if need_kit { build_kit()? } else { [] }
+    Schema { nodes: b.nodes, resources: b.resources, matchers: b.matchers, root, options, needs_ann, kit }
+}
+
+priv fn add_document(mut b: Builder, doc: std.json.Value, uri: str, label: str) -> u64 fails { jsonschema.Error } {
+    b.label = label.clone()
+    b.vocab = Vocab {}
+    let d = b.docs.len()
+    b.docs.push((label.clone(), doc.clone()))
+    let r = b.resources.len()
+    b.resources.push(Resource { uri: uri.clone(), root: 0, dynamic_anchors: [], doc: d })
+    b.stack = [Frame { uri: uri.clone(), prefix: "", resource: r }]
+    let root = walk(mut b, doc, uri, "", r, false)?
+    b.resources[r].root = root
+    root
+}
+
+priv fn bad(at: str, detail: str) -> jsonschema.Error {
+    jsonschema.Error { kind: .InvalidSchema, at: "#${at}", detail: detail.clone() }
+}
+
+priv fn register(mut b: Builder, id: u64, ptr: str) {
+    for f in b.stack {
+        let key = "${f.uri}#${ptr[f.prefix.len()..ptr.len()]}"
+        if !b.targets.contains(key) { b.targets.insert(key, id) }
+    }
+}
+
+/// Keywords whose values are data, not subschemas: never walked.
+priv fn is_data_keyword(k: str) -> bool {
+    k == "enum" || k == "const" || k == "default" || k == "examples" || k == "type" || k == "required"
+        || k == "title" || k == "description" || k == "$$comment" || k == "format" || k == "$$schema"
+        || k == "$$id" || k == "$$anchor" || k == "$$dynamicAnchor" || k == "$$ref" || k == "$$dynamicRef"
+        || k == "$$vocabulary" || k == "dependentRequired" || k == "contentEncoding" || k == "contentMediaType"
+        || k == "deprecated" || k == "readOnly" || k == "writeOnly" || k == "pattern"
+        || k == "multipleOf" || k == "maximum" || k == "exclusiveMaximum" || k == "minimum" || k == "exclusiveMinimum"
+        || k == "maxLength" || k == "minLength" || k == "maxItems" || k == "minItems" || k == "uniqueItems"
+        || k == "maxContains" || k == "minContains" || k == "maxProperties" || k == "minProperties"
+}
+
+/// Compiles the subschema `v` at pointer `ptr` (relative to the document) and returns its node.
+/// `in_unknown`: inside an unknown keyword, where `$id` and anchors identify nothing.
+priv fn walk(mut b: Builder, v: std.json.Value, base_in: str, ptr: str, resource_in: u64, in_unknown: bool) -> u64 fails { jsonschema.Error } {
+    if b.nodes.len() >= MAX_NODES { fail jsonschema.Error.new(.TooLarge, "schema has more than a million subschemas") }
+    let id = b.nodes.len()
+    let loc = "${b.label}#${ptr}"
+    b.nodes.push(Node { loc: loc.clone(), resource: resource_in })
+    let node = Node { loc: loc.clone(), resource: resource_in }
+    let base = base_in.clone()
+    let resource = resource_in
+    let pushed = false
+    let outer_vocab = b.vocab
+    match v {
+        std.json.Value.Bool { value } => {
+            register(mut b, id, ptr)
+            node.always = .Some(value)
+            b.nodes[id] = node
+            return id
+        }
+        std.json.Value.Object { keys, values } => {
+            check_unique_keys(keys, ptr)?
+            // $id first: it sets the base for everything else in this object.
+            if !in_unknown {
+                if field(keys, values, "$$id") is .Some(idv) {
+                    let text = idv.as_str() ?? fail bad(ptr, "$$id must be a string")
+                    let resolved = resolve_uri(base, text)
+                    let (bare, frag) = split_fragment(resolved)
+                    if !frag.is_empty() { fail bad(ptr, "$$id must not have a fragment") }
+                    base = bare.clone()
+                    resource = b.resources.len()
+                    let d = b.resources[resource_in].doc
+                    b.resources.push(Resource { uri: bare.clone(), root: id, dynamic_anchors: [], doc: d, prefix: ptr.clone() })
+                    b.stack.push(Frame { uri: bare.clone(), prefix: ptr.clone(), resource })
+                    pushed = true
+                    node.resource = resource
+                    b.nodes[id] = Node { loc: loc.clone(), resource }
+                }
+                if field(keys, values, "$$schema") is .Some(sv) {
+                    let text = sv.as_str() ?? fail bad(ptr, "$$schema must be a string")
+                    b.vocab = dialect_of(b, text, ptr)?
+                }
+            }
+            register(mut b, id, ptr)
+            node.assert_format = b.vocab.format_assert
+            if !in_unknown {
+                if field(keys, values, "$$anchor") is .Some(av) {
+                    let name = av.as_str() ?? fail bad(ptr, "$$anchor must be a string")
+                    check_anchor(name, ptr)?
+                    let key = "${base}#${name}"
+                    b.targets.insert(key, id)
+                }
+                if field(keys, values, "$$dynamicAnchor") is .Some(av) {
+                    let name = av.as_str() ?? fail bad(ptr, "$$dynamicAnchor must be a string")
+                    check_anchor(name, ptr)?
+                    let key = "${base}#${name}"
+                    if !b.targets.contains(key) { b.targets.insert(key, id) }
+                    b.resources[resource].dynamic_anchors.push((name.clone(), id))
+                }
+            }
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let val = values[i]
+                let at = "${ptr}/${escape_token(k)}"
+                let off = (!b.vocab.validation && is_validation_keyword(k))
+                    || (!b.vocab.applicator && is_applicator_keyword(k))
+                    || (!b.vocab.unevaluated && (k == "unevaluatedItems" || k == "unevaluatedProperties"))
+                if off {
+                    // The dialect leaves this keyword out: it is an unknown keyword here.
+                    walk_unknown(mut b, val, base, at, resource)?
+                } else if k == "dependencies" {
+                    // The pre-2019 spelling of dependentRequired and dependentSchemas.
+                    let (mk, mv) = object_of(val, at)?
+                    for j in 0u64..mk.len() {
+                        let sub = "${at}/${escape_token(mk[j])}"
+                        if is_schema_value(mv[j]) {
+                            let child = walk(mut b, mv[j], base, sub, resource, in_unknown)?
+                            node.dependent_schemas.push((mk[j].clone(), child))
+                        } else {
+                            node.dependent_required.push((mk[j].clone(), strings_of(mv[j], sub)?))
+                        }
+                    }
+                } else if is_data_keyword(k) {
+                    keyword_value(mut b, mut node, k, val, at, base, in_unknown, id)?
+                } else if k == "$$defs" || k == "properties" || k == "patternProperties" || k == "dependentSchemas" {
+                    let (mk, mv) = object_of(val, at)?
+                    check_unique_keys(mk, at)?
+                    for j in 0u64..mk.len() {
+                        let child = walk(mut b, mv[j], base, "${at}/${escape_token(mk[j])}", resource, in_unknown)?
+                        if k == "properties" { node.properties.push((mk[j].clone(), child)) }
+                        else if k == "dependentSchemas" { node.dependent_schemas.push((mk[j].clone(), child)) }
+                        else if k == "patternProperties" {
+                            let m = compile_pattern(mut b, mk[j], at)?
+                            node.pattern_properties.push(PatternProp { matcher: m, node: child })
+                        }
+                    }
+                } else if k == "allOf" || k == "anyOf" || k == "oneOf" || k == "prefixItems" {
+                    let list = list_of(val, at)?
+                    if list.len() == 0 && k != "prefixItems" { fail bad(at, "${k} must not be empty") }
+                    if list.len() == 0 { fail bad(at, "prefixItems must not be empty") }
+                    for j in 0u64..list.len() {
+                        let child = walk(mut b, list[j], base, "${at}/${j}", resource, in_unknown)?
+                        if k == "allOf" { node.all_of.push(child) }
+                        else if k == "anyOf" { node.any_of.push(child) }
+                        else if k == "oneOf" { node.one_of.push(child) }
+                        else { node.prefix_items.push(child) }
+                    }
+                } else if is_single_schema_keyword(k) {
+                    if !is_schema_value(val) { fail bad(at, "${k} must be a schema") }
+                    let child = walk(mut b, val, base, at, resource, in_unknown)?
+                    set_single(mut node, k, child)
+                } else {
+                    // Unknown keyword: its contents are not schemas, but a `$ref` may still point
+                    // into them by JSON Pointer.
+                    walk_unknown(mut b, val, base, at, resource)?
+                }
+            }
+        }
+        _ => fail bad(ptr, "a schema must be an object or a boolean"),
+    }
+    if pushed { let _ = b.stack.pop() ?? Frame { uri: "", prefix: "", resource: 0 } }
+    b.vocab = outer_vocab
+    b.nodes[id] = node
+    id
+}
+
+priv fn is_validation_keyword(k: str) -> bool {
+    k == "type" || k == "enum" || k == "const" || k == "multipleOf" || k == "maximum" || k == "exclusiveMaximum"
+        || k == "minimum" || k == "exclusiveMinimum" || k == "maxLength" || k == "minLength" || k == "pattern"
+        || k == "maxItems" || k == "minItems" || k == "uniqueItems" || k == "maxContains" || k == "minContains"
+        || k == "maxProperties" || k == "minProperties" || k == "required" || k == "dependentRequired"
+}
+
+priv fn is_applicator_keyword(k: str) -> bool {
+    k == "allOf" || k == "anyOf" || k == "oneOf" || k == "not" || k == "if" || k == "then" || k == "else"
+        || k == "dependentSchemas" || k == "prefixItems" || k == "items" || k == "contains" || k == "properties"
+        || k == "patternProperties" || k == "additionalProperties" || k == "propertyNames" || k == "dependencies"
+}
+
+priv const VOCAB_PREFIX: str = "https://json-schema.org/draft/2020-12/vocab/"
+
+/// The vocabularies `$schema: uri` turns on: draft 2020-12 itself, or a registered metaschema
+/// written in draft 2020-12, read from its `$vocabulary`.
+priv fn dialect_of(b: Builder, uri: str, ptr: str) -> Vocab fails { jsonschema.Error } {
+    let bare = if uri.ends_with("#") { uri[0..(uri.len() - 1)].clone() } else { uri.clone() }
+    if bare == DIALECT { return Vocab {} }
+    let meta = loop (k: u64 = 0) {
+        if k == b.external.len() {
+            fail jsonschema.Error { kind: .Unsupported, at: "#${ptr}", detail: "unknown $$schema ${uri}: only draft 2020-12 and metaschemas registered with compile_with are known" }
+        }
+        let (u, d) = b.external[k].clone()
+        if u == bare { break d }
+        continue(k + 1)
+    }
+    let (mk, mv) = object_of(meta, ptr)?
+    let own = field(mk, mv, "$$schema") ?? std.json.Value.Null
+    let own_text = own.as_str() ?? ""
+    if own_text != DIALECT && own_text != "${DIALECT}#" {
+        fail jsonschema.Error { kind: .Unsupported, at: "#${ptr}", detail: "metaschema ${uri} is not written in draft 2020-12" }
+    }
+    let vocab_v = field(mk, mv, "$$vocabulary") ?? return Vocab {}
+    let (vk, vv) = object_of(vocab_v, ptr)?
+    let v = Vocab { validation: false, applicator: false, unevaluated: false, format_assert: false }
+    for i in 0u64..vk.len() {
+        let required = vv[i].as_bool() ?? fail bad(ptr, "$$vocabulary values must be booleans")
+        let name = if vk[i].starts_with(VOCAB_PREFIX) { vk[i][VOCAB_PREFIX.len()..vk[i].len()].clone() } else { "" }
+        if name == "validation" { v.validation = true }
+        else if name == "applicator" { v.applicator = true }
+        else if name == "unevaluated" { v.unevaluated = true }
+        else if name == "format-assertion" { v.format_assert = true }
+        else if name == "core" || name == "meta-data" || name == "content" || name == "format-annotation" {}
+        else if required {
+            fail jsonschema.Error { kind: .Unsupported, at: "#${ptr}", detail: "metaschema ${uri} requires vocabulary ${vk[i]}" }
+        }
+    }
+    v
+}
+
+priv fn is_single_schema_keyword(k: str) -> bool {
+    k == "not" || k == "if" || k == "then" || k == "else" || k == "items" || k == "contains"
+        || k == "additionalProperties" || k == "propertyNames" || k == "unevaluatedItems" || k == "unevaluatedProperties"
+}
+
+priv fn set_single(mut node: Node, k: str, child: u64) {
+    if k == "not" { node.not = .Some(child) }
+    else if k == "if" { node.if_ = .Some(child) }
+    else if k == "then" { node.then_ = .Some(child) }
+    else if k == "else" { node.else_ = .Some(child) }
+    else if k == "items" { node.items = .Some(child) }
+    else if k == "contains" { node.contains = .Some(child) }
+    else if k == "additionalProperties" { node.additional_properties = .Some(child) }
+    else if k == "propertyNames" { node.property_names = .Some(child) }
+    else if k == "unevaluatedItems" { node.unevaluated_items = .Some(child) }
+    else { node.unevaluated_properties = .Some(child) }
+}
+
+priv fn is_schema_value(v: std.json.Value) -> bool {
+    match v {
+        std.json.Value.Bool { .. } => true,
+        std.json.Value.Object { .. } => true,
+        _ => false,
+    }
+}
+
+/// Registers pointer targets inside an unknown keyword's value, without identifiers.
+priv fn walk_unknown(mut b: Builder, v: std.json.Value, base: str, ptr: str, resource: u64) fails { jsonschema.Error } {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let _ = walk(mut b, v, base, ptr, resource, true)?
+        }
+        std.json.Value.Bool { .. } => { let _ = walk(mut b, v, base, ptr, resource, true)? }
+        std.json.Value.List { items } => {
+            for j in 0u64..items.len() { walk_unknown(mut b, items[j], base, "${ptr}/${j}", resource)? }
+        }
+        _ => {}
+    }
+}
+
+priv fn field(keys: buf<str>, values: buf<std.json.Value>, name: str) -> Option<std.json.Value> {
+    for i in 0u64..keys.len() {
+        if keys[i] == name { return .Some(values[i].clone()) }
+    }
+    Option<std.json.Value>.None
+}
+
+priv fn check_unique_keys(keys: buf<str>, at: str) fails { jsonschema.Error } {
+    if keys.len() < 2 { return }
+    let seen: std.Map<str, bool> = std.Map.new()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if seen.contains(k) { fail jsonschema.Error { kind: .InvalidJson, at: "#${at}", detail: "duplicate key `${k}`" } }
+        seen.insert(k.clone(), true)
+    }
+}
+
+priv fn check_anchor(name: str, ptr: str) fails { jsonschema.Error } {
+    let ok = name.len() > 0 && (is_alpha(name.byte(0)) || name.byte(0) == 95)
+    if !ok { fail bad(ptr, "anchor `${name}` must start with a letter or `_`") }
+    for i in 1u64..name.len() {
+        let c = name.byte(i)
+        if !(is_alpha(c) || (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95) { fail bad(ptr, "anchor `${name}` has a character not allowed") }
+    }
+}
+
+priv fn object_of(v: std.json.Value, at: str) -> (buf<str>, buf<std.json.Value>) fails { jsonschema.Error } {
+    match v {
+        std.json.Value.Object { keys, values } => (keys.clone(), values.clone()),
+        _ => fail bad(at, "must be an object"),
+    }
+}
+
+priv fn list_of(v: std.json.Value, at: str) -> buf<std.json.Value> fails { jsonschema.Error } {
+    match v {
+        std.json.Value.List { items } => items.clone(),
+        _ => fail bad(at, "must be an array"),
+    }
+}
+
+priv fn number_of(v: std.json.Value, at: str) -> Num fails { jsonschema.Error } {
+    match v {
+        std.json.Value.Number { value } => Num.parse(value.text)?,
+        _ => fail bad(at, "must be a number"),
+    }
+}
+
+priv fn count_of(v: std.json.Value, at: str) -> u64 fails { jsonschema.Error } {
+    let n = number_of(v, at)?
+    n.to_u64() ?? fail bad(at, "must be a non-negative integer")
+}
+
+priv fn strings_of(v: std.json.Value, at: str) -> Vec<str> fails { jsonschema.Error } {
+    let list = list_of(v, at)?
+    let out: Vec<str> = []
+    for i in 0u64..list.len() {
+        let item = list[i]
+        let s = item.as_str() ?? fail bad(at, "must be an array of strings")
+        if out.contains(s) { fail bad(at, "must not repeat `${s}`") }
+        out.push(s.clone())
+    }
+    out
+}
+
+priv fn compile_pattern(mut b: Builder, text: str, at: str) -> u64 fails { jsonschema.Error } {
+    let r = try regex.Matcher.compile(ecma_to_engine(text), regex.CompileOptions { budget: regex.BudgetMode.Runtime })
+    match move r {
+        .Ok(m) => {
+            b.matchers.push(m)
+            b.matchers.len() - 1
+        }
+        .Err(_) => fail jsonschema.Error { kind: .UnsupportedPattern, at: "#${at}", detail: text.clone() },
+    }
+}
+
+/// Type names → bits: null 1, boolean 2, object 4, array 8, number 16, string 32, integer 64.
+priv fn type_bit(name: str) -> u64 {
+    if name == "null" { 1 } else if name == "boolean" { 2 } else if name == "object" { 4 } else if name == "array" { 8 }
+    else if name == "number" { 16 } else if name == "string" { 32 } else if name == "integer" { 64 } else { 0 }
+}
+
+priv fn keyword_value(mut b: Builder, mut node: Node, k: str, v: std.json.Value, at: str, base: str, in_unknown: bool, id: u64) fails { jsonschema.Error } {
+    if k == "type" {
+        let bits = match v {
+            std.json.Value.Str { value } => type_bit(value),
+            std.json.Value.List { items } => {
+                if items.len() == 0 { fail bad(at, "type must not be empty") }
+                let acc = 0u64
+                for ti in 0u64..items.len() {
+                    let t = items[ti]
+                    let name = t.as_str() ?? fail bad(at, "type must name types")
+                    let bit = type_bit(name)
+                    if bit == 0 || (acc / bit) % 2 == 1 { fail bad(at, "unknown or repeated type `${name}`") }
+                    acc = acc + bit
+                }
+                acc
+            }
+            _ => 0,
+        }
+        if bits == 0 { fail bad(at, "type must be a type name or a list of them") }
+        node.types = bits
+    } else if k == "enum" {
+        let list = list_of(v, at)?
+        for i in 0u64..list.len() {
+            let key = ""
+            if !canon(list[i], mut key, 0) { fail jsonschema.Error { kind: .TooLarge, at: "#${at}", detail: "enum value nested too deeply" } }
+            node.enum_keys.push(key)
+        }
+        if list.len() == 0 { node.enum_keys.push("\u{0}never") }
+    } else if k == "const" {
+        let key = ""
+        if !canon(v, mut key, 0) { fail jsonschema.Error { kind: .TooLarge, at: "#${at}", detail: "const nested too deeply" } }
+        node.const_key = .Some(key)
+        node.const_value = .Some(v.clone())
+    } else if k == "multipleOf" {
+        let n = number_of(v, at)?
+        if n.neg || n.is_zero() { fail bad(at, "multipleOf must be greater than 0") }
+        node.multiple_of = .Some(n)
+    } else if k == "maximum" { node.maximum = .Some(number_of(v, at)?) }
+    else if k == "exclusiveMaximum" { node.exclusive_maximum = .Some(number_of(v, at)?) }
+    else if k == "minimum" { node.minimum = .Some(number_of(v, at)?) }
+    else if k == "exclusiveMinimum" { node.exclusive_minimum = .Some(number_of(v, at)?) }
+    else if k == "maxLength" { node.max_length = .Some(count_of(v, at)?) }
+    else if k == "minLength" { node.min_length = .Some(count_of(v, at)?) }
+    else if k == "maxItems" { node.max_items = .Some(count_of(v, at)?) }
+    else if k == "minItems" { node.min_items = .Some(count_of(v, at)?) }
+    else if k == "maxContains" { node.max_contains = .Some(count_of(v, at)?) }
+    else if k == "minContains" { node.min_contains = .Some(count_of(v, at)?) }
+    else if k == "maxProperties" { node.max_properties = .Some(count_of(v, at)?) }
+    else if k == "minProperties" { node.min_properties = .Some(count_of(v, at)?) }
+    else if k == "uniqueItems" { node.unique_items = v.as_bool() ?? fail bad(at, "uniqueItems must be a boolean") }
+    else if k == "required" { node.required = strings_of(v, at)? }
+    else if k == "pattern" {
+        let text = v.as_str() ?? fail bad(at, "pattern must be a string")
+        node.pattern = .Some(compile_pattern(mut b, text, at)?)
+        node.pattern_text = text.clone()
+    } else if k == "format" {
+        node.format = v.as_str() ?? fail bad(at, "format must be a string")
+    } else if k == "dependentRequired" {
+        let (mk, mv) = object_of(v, at)?
+        for j in 0u64..mk.len() { node.dependent_required.push((mk[j].clone(), strings_of(mv[j], "${at}/${escape_token(mk[j])}")?)) }
+    } else if k == "$$ref" || k == "$$dynamicRef" {
+        let text = v.as_str() ?? fail bad(at, "${k} must be a string")
+        b.pending.push(Pending { node: id, uri: resolve_uri(base, text), dynamic: k == "$$dynamicRef", in_unknown, at: at.clone() })
+    }
+}
+
+/// Resolves every pending `$ref` and `$dynamicRef` to a node.
+priv fn link(mut b: Builder) fails { jsonschema.Error } {
+    let k = 0u64
+    while k < b.pending.len() {
+        let p = Pending { node: b.pending[k].node, uri: b.pending[k].uri.clone(), dynamic: b.pending[k].dynamic, in_unknown: b.pending[k].in_unknown, at: b.pending[k].at.clone() }
+        k = k + 1
+        let (bare, frag) = split_fragment(p.uri)
+        let anchor = !frag.is_empty() && frag.byte(0) != 47
+        let pointer = if anchor { "" } else { decode_fragment(frag)? }
+        let key = if anchor { "${bare}#${frag}" } else { "${bare}#${pointer}" }
+        let found = lookup(b, key)
+        if found.is_none() && load_document(mut b, bare)? { found = lookup(b, key) }
+        if found.is_none() && load_all(mut b)? { found = lookup(b, key) }
+        if found.is_none() && !anchor { found = compile_pointer_target(mut b, bare, pointer)? }
+        match found {
+            .None => {
+                if p.in_unknown {
+                    b.nodes[p.node].broken_ref = true
+                } else {
+                    fail jsonschema.Error { kind: .UnresolvedRef, at: "#${p.at}", detail: p.uri.clone() }
+                }
+            }
+            .Some(t) => {
+                if p.dynamic {
+                    // Dynamic only when the initial target carries the same $dynamicAnchor.
+                    let r = b.nodes[t].resource
+                    let dynamic = anchor && b.resources[r].dynamic_anchors.contains((frag.clone(), t))
+                    b.nodes[p.node].dynamic_ref = .Some(DynRef { target: t, dynamic, name: frag.clone() })
+                } else {
+                    b.nodes[p.node].ref_ = .Some(t)
+                }
+            }
+        }
+    }
+}
+
+priv fn lookup(b: Builder, key: str) -> Option<u64> {
+    if b.targets.contains(key) { .Some(b.targets.get(key) ?? 0) } else { Option<u64>.None }
+}
+
+/// Compiles the registered document `uri`, if it is one and not compiled yet.
+priv fn load_document(mut b: Builder, uri: str) -> bool fails { jsonschema.Error } {
+    for k in 0u64..b.external.len() {
+        if !b.loaded[k] && b.external[k].0 == uri {
+            b.loaded[k] = true
+            let (u, d) = b.external[k].clone()
+            let _ = add_document(mut b, d, u, u)?
+            return true
+        }
+    }
+    false
+}
+
+/// Compiles every registered document not compiled yet: one may hold the target under an
+/// embedded `$id`.
+priv fn load_all(mut b: Builder) -> bool fails { jsonschema.Error } {
+    let any = false
+    for k in 0u64..b.external.len() {
+        if !b.loaded[k] {
+            b.loaded[k] = true
+            let (u, d) = b.external[k].clone()
+            let _ = add_document(mut b, d, u, u)?
+            any = true
+        }
+    }
+    any
+}
+
+/// A `$ref` by JSON Pointer to a place no keyword marks as a schema (inside `examples`, say):
+/// the value there is compiled as a schema, if it is one.
+priv fn compile_pointer_target(mut b: Builder, uri: str, pointer: str) -> Option<u64> fails { jsonschema.Error } {
+    for r in 0u64..b.resources.len() {
+        if b.resources[r].uri != uri { continue }
+        let (label, doc) = b.docs[b.resources[r].doc].clone()
+        let prefix = b.resources[r].prefix.clone()
+        let full = "${prefix}${pointer}"
+        let v = pointer_get(doc, full) ?? return Option<u64>.None
+        if !is_schema_value(v) { return Option<u64>.None }
+        b.label = label
+        b.stack = [Frame { uri: uri.clone(), prefix: prefix.clone(), resource: r }]
+        let id = walk(mut b, v, uri, full, r, false)?
+        return .Some(id)
+    }
+    Option<u64>.None
+}
+
+/// The value at JSON Pointer `pointer` (RFC 6901) inside `v`.
+priv fn pointer_get(v: std.json.Value, pointer: str) -> Option<std.json.Value> {
+    if pointer.is_empty() { return .Some(v.clone()) }
+    if pointer.byte(0) != 47 { return Option<std.json.Value>.None }
+    let cur = v.clone()
+    let rest = pointer[1..pointer.len()].clone()
+    let tokens = rest.split("/")
+    for raw in tokens {
+        let t = raw.replace("~1", "/").replace("~0", "~")
+        let next: Option<std.json.Value> = match cur {
+            std.json.Value.Object { keys, values } => {
+                let found: Option<std.json.Value> = Option<std.json.Value>.None
+                for i in 0u64..keys.len() {
+                    if keys[i] == t { found = .Some(values[i].clone()) }
+                }
+                found
+            }
+            std.json.Value.List { items } => {
+                let idx = try Num.parse(t)
+                let at: Option<u64> = match idx { .Ok(n) => n.to_u64(), .Err(_) => Option<u64>.None }
+                match at {
+                    .Some(i) => if i < items.len() && (t == "0" || t.byte(0) != 48) { .Some(items[i].clone()) } else { Option<std.json.Value>.None },
+                    .None => Option<std.json.Value>.None,
+                }
+            }
+            _ => Option<std.json.Value>.None,
+        }
+        cur = next ?? return Option<std.json.Value>.None
+    }
+    .Some(cur)
+}
+
+/// Parses JSON text (RFC 8259). Fails `InvalidJson` on anything else, and on an object that
+/// repeats a key anywhere: parsers disagree on which of the two wins.
+pub fn parse_json(text: str) -> std.json.Value fails { jsonschema.Error } {
+    let r = try std.json.decode<std.json.Value>(text)
+    match move r {
+        .Ok(v) => {
+            if first_repeat(v) is .Some(k) { fail jsonschema.Error.new(.InvalidJson, "duplicate key `${k}`") }
+            v
+        }
+        .Err(_) => fail jsonschema.Error.new(.InvalidJson, "not JSON text"),
+    }
+}
+
+/// The first key some object inside `v` repeats.
+pub fn first_repeat(v: std.json.Value) -> Option<str> {
+    match v {
+        std.json.Value.List { items } => {
+            for i in 0u64..items.len() {
+                if first_repeat(items[i]) is .Some(k) { return .Some(k) }
+            }
+            Option<str>.None
+        }
+        std.json.Value.Object { keys, values } => {
+            if keys.len() > 1 {
+                let seen: std.Map<str, bool> = std.Map.new()
+                for i in 0u64..keys.len() {
+                    if seen.contains(keys[i]) { return .Some(keys[i].clone()) }
+                    seen.insert(keys[i].clone(), true)
+                }
+            }
+            for i in 0u64..values.len() {
+                if first_repeat(values[i]) is .Some(k) { return .Some(k) }
+            }
+            Option<str>.None
+        }
+        _ => Option<str>.None,
+    }
+}
+
+/// Compiles a schema written as JSON text, with default options.
+pub fn compile_text(schema: str) -> Schema fails { jsonschema.Error } {
+    compile(parse_json(schema)?)?
+}

@@ -1,0 +1,184 @@
+/// URI references for `$id`, `$ref` and anchors: RFC 3986 §5 resolution and JSON Pointer
+/// fragments (RFC 6901).
+namespace jsonschema
+
+/// The parts of a URI reference (RFC 3986 §3). Absent parts are `.None`; the path is always there.
+priv struct Parts {
+    scheme: Option<str>
+    authority: Option<str>
+    path: str
+    query: Option<str>
+    fragment: Option<str>
+}
+
+priv fn parse_parts(s: str) -> Parts {
+    let n = s.len()
+    // Scheme: letters, digits, + - . before the first ':' and before any / ? #
+    let scheme: Option<str> = Option<str>.None
+    let i = 0u64
+    let colon = loop (k: u64 = 0) {
+        if k == n { break n }
+        let b = s.byte(k)
+        if b == 58 { break k }
+        if b == 47 || b == 63 || b == 35 { break n }
+        continue(k + 1)
+    }
+    if colon < n && colon > 0 && is_alpha(s.byte(0)) {
+        let ok = loop (k: u64 = 1) {
+            if k == colon { break true }
+            let b = s.byte(k)
+            if !(is_alpha(b) || (b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46) { break false }
+            continue(k + 1)
+        }
+        if ok {
+            scheme = .Some(s[0..colon].clone())
+            i = colon + 1
+        }
+    }
+    let authority: Option<str> = Option<str>.None
+    if i + 1 < n && s.byte(i) == 47 && s.byte(i + 1) == 47 {
+        let start = i + 2
+        let end = loop (k: u64 = start) {
+            if k == n { break n }
+            let b = s.byte(k)
+            if b == 47 || b == 63 || b == 35 { break k }
+            continue(k + 1)
+        }
+        authority = .Some(s[start..end].clone())
+        i = end
+    }
+    let path_end = loop (k: u64 = i) {
+        if k == n { break n }
+        let b = s.byte(k)
+        if b == 63 || b == 35 { break k }
+        continue(k + 1)
+    }
+    let path = s[i..path_end].clone()
+    i = path_end
+    let query: Option<str> = Option<str>.None
+    if i < n && s.byte(i) == 63 {
+        let end = loop (k: u64 = i + 1) {
+            if k == n || s.byte(k) == 35 { break k }
+            continue(k + 1)
+        }
+        query = .Some(s[(i + 1)..end].clone())
+        i = end
+    }
+    let fragment: Option<str> = if i < n && s.byte(i) == 35 { .Some(s[(i + 1)..n].clone()) } else { Option<str>.None }
+    Parts { scheme, authority, path, query, fragment }
+}
+
+pub fn is_alpha(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+
+priv fn compose(p: Parts) -> str {
+    let out = ""
+    if p.scheme is .Some(s) {
+        out.push(s)
+        out.push(":")
+    }
+    if p.authority is .Some(a) {
+        out.push("//")
+        out.push(a)
+    }
+    out.push(p.path)
+    if p.query is .Some(q) {
+        out.push("?")
+        out.push(q)
+    }
+    if p.fragment is .Some(f) {
+        out.push("#")
+        out.push(f)
+    }
+    out
+}
+
+/// RFC 3986 §5.2.4.
+priv fn remove_dot_segments(path: str) -> str {
+    let input = path.clone()
+    let out: Vec<str> = []
+    let absolute = input.starts_with("/")
+    let segs = input.split("/")
+    let n = segs.len()
+    for k in 0u64..n {
+        let seg = segs[k]
+        if k == 0 && absolute { continue }
+        if seg == "." {
+            if k + 1 == n { out.push("") }
+        } else if seg == ".." {
+            if out.len() > 0 { let _ = out.pop() ?? "" }
+            if k + 1 == n { out.push("") }
+        } else {
+            out.push(seg.clone())
+        }
+    }
+    let joined = std.text.join(out, "/")
+    if absolute { "/${joined}" } else { joined }
+}
+
+/// RFC 3986 §5.2.3.
+priv fn merge(base: Parts, rel_path: str) -> str {
+    if base.authority.is_some() && base.path.is_empty() { return "/${rel_path}" }
+    let cut = loop (k: u64 = base.path.len()) {
+        if k == 0 { break 0 }
+        if base.path.byte(k - 1) == 47 { break k }
+        continue(k - 1)
+    }
+    "${base.path[0..cut]}${rel_path}"
+}
+
+/// `reference` resolved against `base` (RFC 3986 §5.2.2). The result keeps `reference`'s
+/// fragment, if it has one.
+pub fn resolve_uri(base: str, reference: str) -> str {
+    let r = parse_parts(reference)
+    let b = parse_parts(base)
+    let t = if r.scheme.is_some() {
+        Parts { scheme: r.scheme.clone(), authority: r.authority.clone(), path: remove_dot_segments(r.path), query: r.query.clone(), fragment: r.fragment.clone() }
+    } else if r.authority.is_some() {
+        Parts { scheme: b.scheme.clone(), authority: r.authority.clone(), path: remove_dot_segments(r.path), query: r.query.clone(), fragment: r.fragment.clone() }
+    } else if r.path.is_empty() {
+        let q = if r.query.is_some() { r.query.clone() } else { b.query.clone() }
+        Parts { scheme: b.scheme.clone(), authority: b.authority.clone(), path: b.path.clone(), query: q, fragment: r.fragment.clone() }
+    } else if r.path.starts_with("/") {
+        Parts { scheme: b.scheme.clone(), authority: b.authority.clone(), path: remove_dot_segments(r.path), query: r.query.clone(), fragment: r.fragment.clone() }
+    } else {
+        Parts { scheme: b.scheme.clone(), authority: b.authority.clone(), path: remove_dot_segments(merge(b, r.path)), query: r.query.clone(), fragment: r.fragment.clone() }
+    }
+    compose(t)
+}
+
+/// `uri` without its fragment, and the fragment (empty when there is none).
+pub fn split_fragment(uri: str) -> (str, str) {
+    let at = uri.find("#") ?? uri.len()
+    if at == uri.len() { return (uri.clone(), "") }
+    (uri[0..at].clone(), uri[(at + 1)..uri.len()].clone())
+}
+
+/// Does `uri` carry a scheme (an absolute URI, possibly with a fragment)?
+pub fn has_scheme(uri: str) -> bool {
+    parse_parts(uri).scheme.is_some()
+}
+
+/// One JSON Pointer token escaped for use in a pointer (`~` → `~0`, `/` → `~1`).
+pub fn escape_token(token: str) -> str {
+    let out = ""
+    let start = 0u64
+    for i in 0u64..token.len() {
+        let b = token.byte(i)
+        if b == 126 || b == 47 {
+            // `~` and `/` are ASCII, so the cut falls between characters.
+            out.push(token[start..i])
+            out.push(if b == 126 { "~0" } else { "~1" })
+            start = i + 1
+        }
+    }
+    out.push(token[start..token.len()])
+    out
+}
+
+/// A URI fragment decoded from percent-encoding (`%25` → `%`), as a `$ref` pointer needs it.
+pub fn decode_fragment(fragment: str) -> str fails { jsonschema.Error } {
+    let out = ""
+    let r = try std.url.decode_component(fragment, mut out)
+    if r is .Err(_) { fail jsonschema.Error.new(.InvalidSchema, "bad percent-encoding in `#${fragment}`") }
+    out
+}

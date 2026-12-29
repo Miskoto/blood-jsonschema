@@ -1,0 +1,58 @@
+/// Failures to compile a schema.
+namespace jsonschema
+
+@derive(Copy, Eq)
+pub enum ErrorKind {
+    /// Not a valid JSON Schema 2020-12: a keyword with the wrong kind of value, a bad `$id`, ...
+    InvalidSchema
+    /// A `$ref` or `$dynamicRef` whose target is neither in the schema nor registered.
+    UnresolvedRef
+    /// A `pattern` the regex engine cannot run in linear time (lookaround, backreferences) or
+    /// does not understand.
+    UnsupportedPattern
+    /// A `$schema` other than draft 2020-12, or a feature this library does not have.
+    Unsupported
+    /// A schema or number over a limit.
+    TooLarge
+    /// Text that is not JSON, or JSON with a duplicated object key.
+    InvalidJson
+}
+
+@derive(Eq)
+pub struct Error {
+    pub kind: ErrorKind
+    /// Where in the schema, as a JSON Pointer.
+    pub at: str = ""
+    pub detail: str = ""
+}
+
+pub fn Error.new(kind: ErrorKind, detail: str) -> Error {
+    Error { kind, detail: detail.clone() }
+}
+
+impl std.Show for ErrorKind {
+    fn show(k: Self, mut out: str) {
+        match k {
+            ErrorKind.InvalidSchema => out.push("invalid schema"),
+            ErrorKind.UnresolvedRef => out.push("unresolved reference"),
+            ErrorKind.UnsupportedPattern => out.push("unsupported pattern"),
+            ErrorKind.Unsupported => out.push("unsupported"),
+            ErrorKind.TooLarge => out.push("too large"),
+            ErrorKind.InvalidJson => out.push("invalid JSON"),
+        }
+    }
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut out: str) {
+        std.Show.show(e.kind, mut out)
+        if !e.at.is_empty() {
+            out.push(" at ")
+            out.push(e.at)
+        }
+        if !e.detail.is_empty() {
+            out.push(": ")
+            out.push(e.detail)
+        }
+    }
+}
